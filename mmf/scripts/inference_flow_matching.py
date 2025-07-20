@@ -47,16 +47,16 @@ def load_trained_model(model_path, config_path=None):
         config = {}
     
     # Set default values for missing parameters
-    # These defaults match the training script values
+    # These defaults match the training script values and MMD's architecture
     config.setdefault('state_dim', 4)  # [x, y, vx, vy]
     config.setdefault('n_support_points', 64)  # Horizon length
-    config.setdefault('n_flow_steps', 100)
+    config.setdefault('n_flow_steps', 25)  # Changed from 100 to 25 to match MMD's 25 denoising steps
     config.setdefault('sigma_min', 1e-4)
     config.setdefault('unet_input_dim', 32)
-    config.setdefault('dim_mults_option', 0)
+    config.setdefault('dim_mults_option', 1)  # Use complex architecture
     config.setdefault('conditioning_embed_dim', 32)
     config.setdefault('conditioning_type', 'default')
-    config.setdefault('self_attention', False)
+    config.setdefault('self_attention', True)  # Enable self-attention for complex architecture
     config.setdefault('time_emb_dim', 32)
     
     # Create model with same architecture as training

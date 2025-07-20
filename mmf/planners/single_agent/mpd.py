@@ -2,8 +2,7 @@ import os
 import torch
 from mmf.models import FlowMatchingModel
 from mmf.models.diffusion_models.guides import GuideManagerTrajectoriesWithVelocity
-from mmf.planners.single_agent.common import PlannerOutput
-from mmf.planners.single_agent.single_agent_planner_base import SingleAgentPlanner
+from mmf.planners.single_agent.common import SingleAgentPlanner, PlannerOutput
 from mmd.common.experiences import PathExperience, PathBatchExperience
 from mmf.trainer.train_loaders import get_model
 from torch_robotics.torch_utils.torch_utils import freeze_torch_model_params
@@ -25,7 +24,9 @@ class MPD(SingleAgentPlanner):
                  n_local_inference_denoising_steps: int,
                  **kwargs
                  ):
-        super().__init__(model_id, planner_alg, **kwargs)
+        super().__init__()
+        self.model_id = model_id
+        self.planner_alg = planner_alg
         self.model_dir = model_dir
         self.tensor_args = tensor_args
         self.n_local_inference_noising_steps = n_local_inference_noising_steps
@@ -89,10 +90,10 @@ class MPD(SingleAgentPlanner):
         else:
             # Refine existing trajectory
             trajs_final = self.model.run_local_inference(
-                seed_trajectory_b=experience.trajs,
+                seed_trajectory_b=experience.path_b,
                 n_denoising_steps=self.n_local_inference_denoising_steps,
                 hard_conds=hard_conds,
-                n_samples=experience.trajs.shape[0],
+                n_samples=experience.path_b.shape[0],
                 return_chain=False
             )
 

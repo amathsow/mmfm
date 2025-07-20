@@ -17,7 +17,6 @@ The comparison framework evaluates both planners on the same planning problems a
 ```
 mmf/scripts/comparison/
 ├── compare_mmf_vs_mmd.py       # Main comparison script
-├── test_comparison.py          # Test script to validate framework
 ├── README.md                   # This documentation
 └── __init__.py                 # Module init file
 
@@ -28,17 +27,7 @@ mmf/planners/single_agent/
 
 ## 🚀 Quick Start
 
-### 1. Test the Framework
-
-First, validate that everything works:
-
-```bash
-conda activate mmd
-cd /path/to/mmfm
-PYTHONPATH=/path/to/mmfm:$PYTHONPATH python mmf/scripts/comparison/test_comparison.py
-```
-
-### 2. Run Simple Comparison
+### Run Comparison
 
 Run a basic comparison with 5 problems:
 
@@ -232,9 +221,8 @@ This framework is useful for:
 If you encounter issues:
 
 1. **Check Prerequisites**: Ensure MMD and MMF are properly installed
-2. **Run Tests**: Use `test_comparison.py` to isolate problems
-3. **Check Logs**: Review error messages and debug output
-4. **Validate Models**: Ensure trained models are available
+2. **Check Logs**: Review error messages and debug output
+3. **Validate Models**: Ensure trained models are available
 
 ## 🎉 Example Usage
 
@@ -246,13 +234,10 @@ conda activate mmd
 cd /path/to/mmfm
 export PYTHONPATH=/path/to/mmfm:$PYTHONPATH
 
-# 2. Test framework
-python mmf/scripts/comparison/test_comparison.py
-
-# 3. Run comparison
+# 2. Run comparison
 python mmf/scripts/comparison/compare_mmf_vs_mmd.py
 
-# 4. View results
+# 3. View results
 ls comparison_results/
 cat comparison_results/*/summary_stats.txt
 ```

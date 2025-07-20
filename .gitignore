@@ -253,6 +253,50 @@ outputs/
 figures/
 plots/
 
+# Enhanced Flow Matching specific
+# Training run directories  
+logs/enhanced_flow_matching_*/
+logs/flow_matching_*/
+logs/train_*/
+logs/*/checkpoints/
+logs/*/wandb/
+
+# Model artifacts
+model_current.pth
+model_current_state_dict.pth
+model_best.pth
+model_ema.pth
+*_checkpoint_*.pth
+
+# Training state
+optimizer_state.pth
+scheduler_state.pth
+training_state.pkl
+
+# Comparison and evaluation results  
+comparison_results_*/
+evaluation_*/
+metrics_*/
+
+# Large datasets (if any get downloaded)
+data/
+dataset/
+datasets/
+*.h5
+*.hdf5
+*.npz
+*.npy
+
+# Experiment outputs
+experiments/
+experiment_*/
+runs_*/
+
+# Debug and temporary files
+debug_*/
+test_enhanced_flow_matching.py
+*.tmp
+
 # Configuration files with secrets
 secrets.yaml
 config_local.yaml

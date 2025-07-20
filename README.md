@@ -1,289 +1,218 @@
-# MMF (Motion Matching Flow)
+# MMF (Multi-robot Motion planning with Flow matching) 
 
-**Flow Matching Meets Motion Planning: A Continuous Alternative to Diffusion Models for Trajectory Generation**
 
-MMF is a novel approach to trajectory generation that uses Flow Matching instead of diffusion models, providing a continuous and potentially more efficient alternative to Motion Matching Diffusion (MMD).
+This project implements an advanced flow matching approach for multi-robot motion planning that learns to generate collision-free, smooth trajectories. MMF provides a more efficient alternative to diffusion-based methods (MMD) with enhanced physics-based guidance and adaptive ODE integration.
 
-## 🚀 Overview
+## What's New in MMF
 
-This repository implements:
-- **Flow Matching Models** for trajectory generation
-- **Planning Interface** compatible with MMD framework
-- **Comprehensive Comparison Tools** (MMF vs MMD)
-- **Training and Inference Pipelines**
-- **Multi-agent planning capabilities**
+- **25 Flow Steps**: Efficient generation matching MMD performance
+- **Adaptive ODE Integration**: Dopri5, Heun, RK4 solvers with error control
+- **Physics-Based Guidance**: Real-time collision avoidance + trajectory smoothing
+- **Architecture**: MMD-compatible TemporalUNet with attention mechanisms
+- **Learnable Guidance**: Neural network-based constraint scaling (optional)
 
-## 📋 Prerequisites
+## What You Can Do
 
-- Python 3.8+
-- CUDA-capable GPU (recommended)
-- Git
+- **Train Enhanced MMF models** with GPU acceleration or CPU
+- **Compare MMF vs MMD** performance with detailed metrics
+- **Generate high-quality trajectories** with physics constraints
+- **Track experiments** with WandB integration
+- **Deploy trained models** for real-time motion planning
 
-## 🔧 Installation & Setup
+## Installation & Setup
 
-### 1. Clone the MMF Repository
-
+### 1. Prerequisites
 ```bash
-git clone https://github.com/amathsow/mmfm.git
-cd mmfm
+# Ensure you have:
+# - NVIDIA GPU with drivers installed
+# - CUDA 12.1+ compatible PyTorch
+# - Conda environment with dependencies
 ```
 
-### 2. Clone the MMD Repository
-
-**Important**: The MMF framework requires the MMD repository for comparison tools and shared components.
-
+### 2. Environment Setup
 ```bash
-# Clone MMD repository as a sibling directory
-git clone https://github.com/yoraish/mmd.git
-```
-
-Your directory structure should look like:
-```
-mmfm/                 # This repository
-├── mmf/             # MMF framework code
-├── mmd/             # MMD repository (cloned separately)
-├── README.md
-└── .gitignore
-```
-
-### 3. Environment Setup
-
-Create and activate the conda environment:
-
-```bash
-# Create environment from MMD (includes all dependencies)
-cd mmd
-conda env create -f environment.yml
+# Activate the mmd conda environment
 conda activate mmd
 
-# Or create from MMF environment file
-cd ../mmfm
-conda env create -f environment.yml
-conda activate mmd
+# Verify GPU is available
+python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}')"
 ```
 
-### 4. Install Dependencies
-
+### 3. Path Configuration
 ```bash
-# Set up MMD dependencies
-cd mmd
-pip install -e .
+# Add to your ~/.bashrc or run each time:
+export PYTHONPATH=/path/to/your/mmfm:$PYTHONPATH
 
-# Set up Python path
-export PYTHONPATH=/path/to/mmfm:$PYTHONPATH
+# For example:
+export PYTHONPATH=/home/amath/Documents/challenges/mmfm:$PYTHONPATH
 ```
 
-### 5. Create Symbolic Links
-
-Create necessary symbolic links for data access:
-
+### 4. WandB Setup (Recommended)
 ```bash
-cd mmfm
-ln -sf mmd/data_trajectories data_trajectories
-cd mmd/data_trajectories/EnvConveyor2D-RobotPlanarDisk
-ln -sf 214 0  # Create symlink for MMD compatibility
+# Install wandb if needed
+pip install wandb
+
+# Login with your API key
+wandb login
 ```
 
-## 🎯 Quick Start
+## Quick Start Training
 
-### Training a Flow Matching Model
-
+### Option 1: Enhanced Training Script (Recommended)
 ```bash
-cd mmfm
-PYTHONPATH=/path/to/mmfm:$PYTHONPATH python mmf/scripts/train_flow_matching/train.py
+# Use the optimized shell script with all enhancements
+./train_enhanced_flow_matching.sh
+
+# This automatically sets:
+# - 25 flow steps (optimal efficiency)
+# - GPU acceleration
+# - Adaptive ODE integration
+# - Physics-based guidance
+# - EMA training with proper decay
+# - WandB logging
 ```
 
-### Running Inference
-
+### Option 2: Custom Training
 ```bash
-PYTHONPATH=/path/to/mmfm:$PYTHONPATH python mmf/scripts/inference_flow_matching.py
+python mmf/scripts/train_flow_matching/train.py \
+    --dataset_subdir="EnvConveyor2D-RobotPlanarDisk" \
+    --n_flow_steps=25 \
+    --sigma_min=0.001 \
+    --batch_size=128 \
+    --lr=3e-4 \
+    --use_adaptive_ode=true \
+    --use_guidance=true \
+    --num_train_steps=500000 \
+    --wandb_mode=online \
+    --wandb_project=mmf
 ```
 
-### Testing the Setup
 
+
+## Inference & Generation
+
+### Generate Trajectories
 ```bash
-# Test MMF and MMD integration
-PYTHONPATH=/path/to/mmfm:$PYTHONPATH python mmf/scripts/comparison/test_mmd_mmf_integration.py
+python mmf/scripts/inference_flow_matching.py \
+    --model_path="logs/enhanced_flow_matching_*/model_current.pth" \
+    --n_trajectories=10 \
+    --n_flow_steps=25
 ```
 
-### Running Comparisons
+### Direct Model Usage
+```python
+from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
 
+# Load trained model
+model = FlowMatchingModel.load_from_checkpoint("path/to/checkpoint")
+
+# Generate trajectory
+trajectory = model.generate_trajectory(
+    start_state=[0, 0, 0, 0],
+    goal_state=[5, 5, 0, 0], 
+    n_flow_steps=25
+)
+```
+
+## Comparison with MMD
+
+### Run Full Comparison
 ```bash
-# Compare MMF vs MMD performance
-PYTHONPATH=/path/to/mmfm:$PYTHONPATH python mmf/scripts/comparison/compare_mmf_vs_mmd.py
+python mmf/scripts/comparison/compare_mmf_vs_mmd.py
+
+# This compares:
+# - Planning time (MMF vs MMD)
+# - Trajectory quality (smoothness, collision-free)
+# - Success rates
+# - Physics compliance
 ```
 
-## 📁 Project Structure
+### Expected Results
+
+For now MMF perform slighly better but we still doing some hyper parameter tuning
+
+## Key Configuration Options
+
+### Enhanced Features
+```bash
+# Adaptive ODE Integration
+--use_adaptive_ode=true
+--ode_solver_method="dopri5"      # or "adaptive_heun", "rk4"
+--ode_rtol=1e-5 --ode_atol=1e-7
+
+# Physics-Based Guidance
+--use_guidance=true
+--guidance_collision_weight=1.0
+--guidance_smoothness_weight=0.1
+--guidance_goal_weight=1.0
+
+# Learnable Guidance (Optional)
+--use_learnable_guidance=true
+--guidance_hidden_dim=64
+
+# Enhanced Training
+--use_ema=true --ema_decay=0.995
+--batch_size=128 --lr=3e-4
+```
+
+### Dataset Options
+- `EnvConveyor2D-RobotPlanarDisk` - Industrial conveyor environment
+- `EnvEmpty2D-RobotPlanarDisk` - Open space navigation  
+- `EnvHighways2D-RobotPlanarDisk` - Corridor/highway navigation
+- `EnvDropRegion2D-RobotPlanarDisk` - Pick-and-place scenarios
+
+We will generate more scenarios dataset with longer horizon and more complex
+
+
+
+## Project Structure
 
 ```
 mmfm/
-├── mmf/                          # Main MMF framework
-│   ├── models/                   # Flow matching models
-│   │   └── flow_matching/        # Core flow matching implementation
-│   ├── losses/                   # Loss functions
-│   ├── trainer/                  # Training utilities
-│   ├── planners/                 # Planning interfaces
-│   │   ├── single_agent/         # Single-agent planners
-│   │   └── multi_agent/          # Multi-agent planners
-│   ├── scripts/                  # Executable scripts
-│   │   ├── train_flow_matching/  # Training scripts
-│   │   ├── comparison/           # Comparison framework
-│   │   └── inference/            # Inference scripts
-│   └── utils/                    # Utility functions
-├── mmd/                          # MMD repository (clone separately)
-├── environment.yml               # Conda environment
-└── README.md                     # This file
+├── train_enhanced_flow_matching.sh    # Main training script
+├── mmf/
+│   ├── models/flow_matching/          # Enhanced flow matching models
+│   │   ├── flow_matching_model.py     # Core MMF model
+│   │   ├── adaptive_ode_solver.py     # Advanced ODE integration
+│   │   ├── learnable_guidance.py      # Neural guidance scaling
+│   │   └── flow_matching_guides.py    # Physics constraints
+│   ├── scripts/
+│   │   ├── train_flow_matching/       # Training infrastructure
+│   │   └── comparison/                # MMF vs MMD comparisons
+│   └── datasets/                      # Data loading & processing
+└── logs/                              # Training outputs & checkpoints
 ```
 
-## 💡 Usage Examples
 
-### Basic Flow Matching Training
+## What's Next?
 
-```python
-from mmf.trainer.trainer import train_flow_matching
-
-# Train a flow matching model
-train_flow_matching(
-    dataset_subdir='EnvConveyor2D-RobotPlanarDisk',
-    n_flow_steps=100,
-    batch_size=32,
-    num_train_steps=100000
-)
-```
-
-### Planning with Flow Matching
-
-```python
-from mmf.planners.single_agent.flow_matching_planner import FlowMatchingPlanner
-import torch
-
-# Create planner
-planner = FlowMatchingPlanner(
-    model_id='EnvConveyor2D-RobotPlanarDisk',
-    start_state_pos=torch.tensor([-0.5, -0.5]),
-    goal_state_pos=torch.tensor([0.5, 0.5]),
-    device='cuda'
-)
-
-# Generate trajectory
-trajectory = planner.plan()
-print(f"Generated trajectory shape: {trajectory.shape}")
-```
-
-### Running Comparisons
-
-```python
-from mmf.scripts.comparison.compare_mmf_vs_mmd import run_comparison_experiment
-
-# Compare MMF vs MMD on multiple problems
-run_comparison_experiment(
-    num_problems=10,
-    environments=["EnvConveyor2D", "EnvHighways2D"],
-    results_dir="my_comparison_results"
-)
-```
-
-## 🔬 Features
-
-### Flow Matching Models
-- **Continuous Normalizing Flows** for trajectory generation
-- **Start/Goal Conditioning** for directed planning
-- **Velocity-aware** trajectory modeling
-- **Multi-environment** support
-
-### Planning Interface
-- **Compatible with MMD** planning framework
-- **Single and Multi-agent** planning
-- **Ensemble methods** for robust planning
-- **Collision-aware** trajectory generation
-
-### Comparison Framework
-- **Head-to-head evaluation** (MMF vs MMD)
-- **Multiple metrics**: Planning time, path length, smoothness, data adherence
-- **Visualization tools** for result analysis
-- **Statistical summaries** and plots
-
-## 📊 Comparison Metrics
-
-The framework evaluates planners on:
-
-- **Planning Time**: Speed of trajectory generation
-- **Path Length**: Total distance of generated paths  
-- **Smoothness**: Average acceleration (trajectory smoothness)
-- **Data Adherence**: Conformity to training data distribution
-- **Success Rate**: Percentage of successful planning attempts
-
-## 🛠️ Troubleshooting
-
-### Common Issues
-
-**Import Errors**:
-```bash
-# Ensure PYTHONPATH is set correctly
-export PYTHONPATH=/path/to/mmfm:$PYTHONPATH
-```
-
-**CUDA Memory Issues**:
-```python
-# Reduce batch sizes in training/comparison
-batch_size = 16  # Instead of 32
-n_samples = 32   # Instead of 64
-```
-
-**MMD Model Loading Errors**:
-```bash
-# Ensure MMD repository is cloned and set up
-cd mmd
-pip install -e .
-```
-
-**Data Path Issues**:
-```bash
-# Check symbolic links are created correctly
-ls -la data_trajectories
-ls -la mmd/data_trajectories/EnvConveyor2D-RobotPlanarDisk/0
-```
-
-### Environment Issues
-
-If you encounter environment conflicts:
-
-```bash
-# Clean installation
-conda env remove -n mmd
-cd mmd && conda env create -f environment.yml
-conda activate mmd
-cd ../mmfm && pip install -e .
-```
-
-## 📚 Documentation
-
-- **Flow Matching Theory**: See `mmf/FLOW_MATCHING_README.md`
-- **Comparison Framework**: See `mmf/scripts/comparison/README.md`
-- **MMD Documentation**: See `mmd/README.md`
-
-## 🤝 Contributing
-
-1. Fork the repository
-2. Create a feature branch (`git checkout -b feature/amazing-feature`)
-3. Commit your changes (`git commit -m 'Add amazing feature'`)
-4. Push to the branch (`git push origin feature/amazing-feature`)
-5. Open a Pull Request
-
-## 📄 License
-
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## 🔗 Related Work
-
-- **MMD (Motion Matching Diffusion)**: [GitHub Repository](https://github.com/yoraish/mmd)
-- **Flow Matching**: [Original Paper](https://arxiv.org/abs/2210.02747)
-- **PIBT**: [Multi-agent Path Finding](https://github.com/Kei18/pibt2)
-
-## 📧 Contact
-
-For questions and support, please open an issue on GitHub or contact the maintainers.
+Future enhancements planned:
+- **Multi-robot coordination**: Simultaneous planning for robot teams
+- **Integration of PIBT** multi robot coordination large scale
+- **3D environments**: Extension beyond 2D planar robots 
+- **Real-time replanning**: Dynamic obstacle avoidance (maybe another paper)
+- **Hardware integration**: Direct robot control system deployment(maybe another paper)
 
 ---
 
-**Happy Planning with Flow Matching! 🚀**
+## Quick Start Summary
+
+```bash
+# 1. Setup
+conda activate mmd
+export PYTHONPATH=/path/to/mmfm:$PYTHONPATH
+
+# 2. Train (GPU accelerated)
+./train_enhanced_flow_matching.sh
+
+# 3. Monitor
+# - WandB dashboard for metrics
+# - nvidia-smi for GPU usage
+# - Training loss should decrease from ~2.17 to <1.0
+
+# 4. Compare
+python mmf/scripts/comparison/compare_mmf_vs_mmd.py
+```
+
+
+*Need help? Check the [Flow Matching README](mmf/FLOW_MATCHING_README.md) for detailed technical information or create an issue.*

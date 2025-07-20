@@ -19,6 +19,11 @@ from typing import Dict, List, Any, Tuple
 import concurrent.futures
 import multiprocessing as mp
 
+# Add the root directory to the path for imports
+sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from mmf.trainer.train_loaders import get_model
+
 # Add paths
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 mmd_path = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'mmd')
@@ -224,24 +229,24 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
             # Set up MMD-specific parameters
             mmd_trained_models_dir = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'mmd', 'data_trained_models')
             mmd_params = {
-                'planner_alg': 'diffusion_prior',  # Use prior only to avoid gradient issues
+                'planner_alg': 'diffusion_prior',  # Use diffusion with guidance
                 'model_id': f'{environment_name}-RobotPlanarDisk',
                 'start_state_pos': start_pos,
                 'goal_state_pos': goal_pos,
-                'device': 'cuda',  # Pass string, not torch.device object
+                'device': str(tensor_args['device']).split(':')[0],  # Use detected device (cpu/cuda)
                 'trained_models_dir': mmd_trained_models_dir,
                 'results_dir': './logs/mmd_results',
                 'debug': kwargs.get('debug', False),
                 'seed': kwargs.get('seed', 0),
                 'n_samples': kwargs.get('n_samples', 64),
-                # Required MMD parameters - disable guiding to avoid gradient issues
+                # Enable MMD guidance for fair comparison
                 'use_guide_on_extra_objects_only': False,
-                'start_guide_steps_fraction': 0.0,
-                'n_guide_steps': 0,
+                'start_guide_steps_fraction': 0.8,  # Start guidance at 80% of steps
+                'n_guide_steps': 2,                 # Use 2 guidance steps
                 'n_diffusion_steps_without_noise': 0,
-                'weight_grad_cost_collision': 0.0,
-                'weight_grad_cost_smoothness': 0.0,
-                'weight_grad_cost_constraints': 0.0,
+                'weight_grad_cost_collision': 1.0,      # Enable collision avoidance
+                'weight_grad_cost_smoothness': 0.1,     # Enable smoothness
+                'weight_grad_cost_constraints': 0.0,    # No hard constraints
                 'weight_grad_cost_soft_constraints': 0.0,
                 'factor_num_interpolated_points_for_collision': 8,
                 'trajectory_duration': 10.0,
@@ -261,22 +266,170 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
                 raise ValueError(f"Unknown MMD planner class: {planner_class}")
         
         elif planner_type == "MMF":
+            # Set model directory (use the latest trained model)
+            model_dir = "logs/0"  # Use the trained model directory
+            
+            # Use the detected device string
+            device_str_mmf = str(tensor_args['device']).split(':')[0]  # Extract 'cpu' or 'cuda'
+            
+            # Create environment, robot, and task objects (same as MMD)
+            if environment_name == "EnvConveyor2D":
+                env = EnvConveyor2D(tensor_args=tensor_args)
+            elif environment_name == "EnvHighways2D":
+                env = EnvHighways2D(tensor_args=tensor_args)
+            elif environment_name == "EnvDropRegion2D":
+                env = EnvDropRegion2D(tensor_args=tensor_args)
+            else:
+                env = EnvConveyor2D(tensor_args=tensor_args)  # Default
+            
+            # Create robot (same as MMD)
+            robot = RobotPlanarDisk(tensor_args=tensor_args)
+            
+            # Create task for collision detection (if available)
+            try:
+                from torch_robotics.tasks.tasks import PlanningTask
+                task = PlanningTask(env=env, robot=robot, tensor_args=tensor_args)
+                print("✅ Task class loaded successfully for collision detection")
+            except ImportError as e:
+                # If Task is not available, use a simple collision checker
+                task = None
+                print(f"⚠️  Task class not available, collision detection disabled: {e}")
+            except Exception as e:
+                task = None
+                print(f"⚠️  Task creation failed, collision detection disabled: {e}")
+            
             if planner_class == "FlowMatchingPlanner":
-                planner = FlowMatchingPlanner(
-                    planner_alg='flow_matching',
-                    model_id=f'{environment_name}-RobotPlanarDisk',
-                    start_state_pos=start_pos,
-                    goal_state_pos=goal_pos,
-                    device=tensor_args['device'],
-                    **kwargs
-                )
+                try:
+                    planner = FlowMatchingPlanner(
+                        model_dir=model_dir,
+                        planner_alg='flow_matching',
+                        device=device_str_mmf,
+                        tensor_args=tensor_args,
+                        # Enhanced Guidance parameters (matching MMD capabilities)
+                        use_guidance=True,              # Enable guidance like MMD
+                        n_flow_steps=25,                # Match MMD's 25 diffusion steps
+                        n_guide_steps=2,                # Match MMD's 2 guidance steps per step
+                        guide_scale=1.0,                # Base guidance scale
+                        start_guide_fraction=0.8,       # Match MMD's 80% start (step 20/25)
+                        env=env,                        # ✅ Pass environment
+                        robot=robot,                    # ✅ Pass robot
+                        task=task,                      # ✅ Pass task
+                        **kwargs
+                    )
+                except Exception as e:
+                    print(f"Failed to initialize FlowMatchingPlanner: {e}")
+                    # Try with minimal parameters that match our training setup
+                    planner = FlowMatchingPlanner(
+                        model_dir=model_dir,
+                        planner_alg='flow_matching',
+                        device=device_str_mmf,
+                        tensor_args=tensor_args,
+                        # Still use guidance parameters matching MMD
+                        use_guidance=True,              # Keep guidance enabled
+                        n_flow_steps=25,                # Match MMD's 25 steps
+                        n_guide_steps=2,                # Match MMD's 2 guidance steps
+                        guide_scale=1.0,                # Base guidance scale
+                        start_guide_fraction=0.8,       # Match MMD's 80% start
+                        env=env,                        # ✅ Still pass environment
+                        robot=robot,                    # ✅ Still pass robot
+                        task=task,                      # ✅ Still pass task
+                        **kwargs
+                    )
+                    
+                    # Patch the _load_model method to use only simplified parameters
+                    original_load_model = planner._load_model
+                    def patched_load_model():
+                        # Load training configuration
+                        config_path = os.path.join(planner.model_dir, 'args.yaml')
+                        if os.path.exists(config_path):
+                            import yaml
+                            with open(config_path, 'r') as f:
+                                config = yaml.safe_load(f)
+                            print(f"📋 Loaded training config: {config_path}")
+                        else:
+                            print(f"⚠️  Warning: No config file found at {config_path}, using defaults")
+                            config = {}
+                        
+                        # Create model with simplified parameters only
+                        model = get_model(
+                            model_class='FlowMatchingModel',
+                            checkpoint_path=None,  # Don't load checkpoint yet
+                            tensor_args=planner.tensor_args,
+                            # Only use parameters that exist in our training config
+                            n_flow_steps=config.get('n_flow_steps', 25),
+                            sigma_min=config.get('sigma_min', 1e-4),
+                            loss_type=config.get('loss_type', 'flow_matching'),
+                            # UNet parameters that match training
+                            state_dim=4,  # Fixed for EnvConveyor2D-RobotPlanarDisk
+                            n_support_points=64,  # Fixed for trajectory datasets
+                            unet_input_dim=config.get('unet_input_dim', 32),
+                            dim_mults_option=config.get('unet_dim_mults_option', 1),
+                            # Guidance parameters
+                            use_guidance=planner.use_guidance,
+                            guide_scale=planner.guide_scale,
+                            start_guide_fraction=planner.start_guide_fraction,
+                        )
+                        
+                        # Load the actual checkpoint - find the latest one
+                        def extract_iter_from_filename(filename):
+                            """Extract iteration number from checkpoint filename"""
+                            try:
+                                # Handle format: model_epoch_XXXX_iter_YYYYYY.pth
+                                if 'iter_' in filename:
+                                    iter_part = filename.split('iter_')[1].split('.pth')[0]
+                                    return int(iter_part)
+                                # Handle format: model_current.pth (treat as latest)
+                                elif 'current' in filename:
+                                    return 999999  # High number to prioritize current
+                                else:
+                                    return 0
+                            except:
+                                return 0
+                        
+                        checkpoint_dir = os.path.join(planner.model_dir, 'checkpoints')
+                        if os.path.exists(checkpoint_dir):
+                            checkpoint_files = [f for f in os.listdir(checkpoint_dir) if f.endswith('.pth')]
+                            if checkpoint_files:
+                                # Find the latest checkpoint (prefer EMA if available, otherwise regular model)
+                                ema_files = [f for f in checkpoint_files if f.startswith('ema_model_') and 'state_dict' not in f]
+                                model_files = [f for f in checkpoint_files if f.startswith('model_') and 'state_dict' not in f]
+                                
+                                if ema_files:
+                                    latest_checkpoint = max(ema_files, key=extract_iter_from_filename)
+                                    checkpoint_path = os.path.join(checkpoint_dir, latest_checkpoint)
+                                    print(f"📈 Loading EMA model from: {checkpoint_path}")
+                                elif model_files:
+                                    latest_checkpoint = max(model_files, key=extract_iter_from_filename)
+                                    checkpoint_path = os.path.join(checkpoint_dir, latest_checkpoint)
+                                    print(f"📊 Loading regular model from: {checkpoint_path}")
+                                else:
+                                    raise ValueError(f"No valid model files found in {checkpoint_dir}")
+                                
+                                # Load the checkpoint
+                                checkpoint = torch.load(checkpoint_path, map_location=planner.device)
+                                model.load_state_dict(checkpoint)
+                                model.eval()
+                                print(f"✅ Successfully loaded model from iteration {extract_iter_from_filename(latest_checkpoint)}")
+                                
+                            else:
+                                raise ValueError(f"No checkpoint files found in {checkpoint_dir}")
+                        else:
+                            raise ValueError(f"Checkpoint directory not found: {checkpoint_dir}")
+                        
+                        return model
+                    
+                    planner._load_model = patched_load_model
+                    planner.model = planner._load_model()  # Reload with patched method
             elif planner_class == "FlowMatchingEnsemble":
                 planner = FlowMatchingEnsemble(
+                    model_dir=model_dir,
                     planner_alg='flow_matching',
-                    model_id=f'{environment_name}-RobotPlanarDisk',
-                    start_state_pos=start_pos,
-                    goal_state_pos=goal_pos,
-                    device=tensor_args['device'],
+                    device=device_str_mmf,
+                    tensor_args=tensor_args,
+                    use_guidance=True,  # Enable guidance with proper environment
+                    env=env,           # ✅ Pass environment
+                    robot=robot,       # ✅ Pass robot
+                    task=task,         # ✅ Pass task
                     **kwargs
                 )
             else:
@@ -301,7 +454,16 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
                 trajectory = result.trajs_final[0] if result.trajs_final is not None else None
         else:
             # MMF planners use plan method
-            trajectory = planner.plan(start_state_pos=start_pos, goal_state_pos=goal_pos)
+            result = planner.plan(start_state=start_pos, goal_state=goal_pos)
+            # Extract the best trajectory from the result
+            if result.trajs_final_coll_free is not None and len(result.trajs_final_coll_free) > 0:
+                if result.idx_best_traj is not None:
+                    trajectory = result.trajs_final_coll_free[result.idx_best_traj]
+                else:
+                    trajectory = result.trajs_final_coll_free[0]  # Use first trajectory if no best found
+            else:
+                # If no collision-free trajectories, use the first trajectory
+                trajectory = result.trajs_final[0] if result.trajs_final is not None else None
         
         planning_time = time.time() - start_time
         
@@ -474,7 +636,9 @@ def run_comparison_experiment(num_problems: int = 10,
         mmf_planner_classes = ["FlowMatchingEnsemble"]
     
     # Setup
-    device = get_torch_device('cuda')
+    device = get_torch_device('cpu' if not torch.cuda.is_available() else 'cuda')
+    device_str = 'cpu' if not torch.cuda.is_available() else 'cuda'
+    print(f"🖥️  Using device: {device}")
     tensor_args = {'device': device, 'dtype': torch.float32}
     fix_random_seed(42)
     
@@ -656,7 +820,7 @@ if __name__ == "__main__":
     print(f"{GREEN}Starting MMF vs MMD Comparison Experiment{RESET}")
     
     # Configuration
-    num_problems = 3  # Start with even smaller number for testing
+    num_problems = 10  # Increased for better statistics
     environments = ["EnvConveyor2D"]  # Start with one environment
     mmd_planner_classes = ["MPD"]  # Start with simpler planner
     mmf_planner_classes = ["FlowMatchingPlanner"]  # Start with simpler planner
@@ -669,13 +833,41 @@ if __name__ == "__main__":
     
     # Check if models exist
     mmd_trained_models_dir = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'mmd', 'data_trained_models')
-    mmf_model_path = "logs/0/checkpoints/model_2_31.pth"
+    
+    # Find the latest MMF checkpoint dynamically
+    mmf_checkpoint_dir = "logs/0/checkpoints"
+    mmf_model_path = None
+    if os.path.exists(mmf_checkpoint_dir):
+        checkpoint_files = [f for f in os.listdir(mmf_checkpoint_dir) if f.endswith('.pth')]
+        if checkpoint_files:
+            # Find the latest checkpoint (prefer EMA, otherwise regular model)
+            def extract_iter_from_filename(filename):
+                try:
+                    if 'iter_' in filename:
+                        iter_part = filename.split('iter_')[1].split('.pth')[0]
+                        return int(iter_part)
+                    elif 'current' in filename:
+                        return 999999
+                    else:
+                        return 0
+                except:
+                    return 0
+            
+            ema_files = [f for f in checkpoint_files if f.startswith('ema_model_') and 'state_dict' not in f]
+            model_files = [f for f in checkpoint_files if f.startswith('model_') and 'state_dict' not in f]
+            
+            if ema_files:
+                latest_checkpoint = max(ema_files, key=extract_iter_from_filename)
+                mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
+            elif model_files:
+                latest_checkpoint = max(model_files, key=extract_iter_from_filename)
+                mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
     
     print(f"\nChecking for trained models...")
     print(f"MMD models directory: {mmd_trained_models_dir}")
     print(f"MMD models exist: {os.path.exists(mmd_trained_models_dir)}")
     print(f"MMF model path: {mmf_model_path}")
-    print(f"MMF model exists: {os.path.exists(mmf_model_path)}")
+    print(f"MMF model exists: {os.path.exists(mmf_model_path) if mmf_model_path else False}")
     
     # Check specific MMD models
     for env in environments:
@@ -700,8 +892,6 @@ if __name__ == "__main__":
         traceback.print_exc()
         
         print(f"\n{RED}Troubleshooting suggestions:{RESET}")
-        print("1. Run the integration test first:")
-        print("   python mmf/scripts/comparison/test_mmd_mmf_integration.py")
-        print("2. Check that both MMD and MMF models are available")
-        print("3. Verify PYTHONPATH includes both mmd and mmf directories")
-        print("4. Check CUDA availability and memory") 
+        print("1. Check that both MMD and MMF models are available")
+        print("2. Verify that training completed successfully")
+        print("3. Check model paths and configurations") 

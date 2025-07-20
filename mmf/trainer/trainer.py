@@ -1,32 +1,73 @@
-import os
-import torch
-import time
-from tqdm import tqdm
-from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
-from mmf.utils.file_utils import create_dir
-from mmf.losses.flow_matching_loss import FlowMatchingLoss
-from torch_robotics.torch_utils.torch_utils import DEFAULT_TENSOR_ARGS, dict_to_device, to_numpy
 
-class TimerCUDA:
-    def __init__(self):
-        self.start_time = None
-        self.elapsed = 0
+import copy
+from math import ceil
+import numpy as np
+import os
+import time
+import torch
+from collections import defaultdict
+from tqdm.autonotebook import tqdm
+
+# Add wandb import
+try:
+    import wandb
+    WANDB_AVAILABLE = True
+except ImportError:
+    WANDB_AVAILABLE = False
+    print("Warning: wandb not available. Install with: pip install wandb")
+
+from torch_robotics.torch_utils.torch_timer import TimerCUDA
+from torch_robotics.torch_utils.torch_utils import dict_to_device, DEFAULT_TENSOR_ARGS, to_numpy
+
+
+def get_num_epochs(num_train_steps, batch_size, dataset_len):
+    return ceil(num_train_steps * batch_size / dataset_len)
+
+
+def save_models_to_disk(models_prefix_l, epoch, total_steps, checkpoints_dir=None):
+    """Save multiple models with prefixes"""
+    for model, prefix in models_prefix_l:
+        if model is not None:
+            save_model_to_disk(model, epoch, total_steps, checkpoints_dir, prefix=f'{prefix}_')
+
+
+def save_model_to_disk(model, epoch, total_steps, checkpoints_dir=None, prefix='model_'):
+    """Save individual model to disk"""
+    if hasattr(model, 'is_frozen') and model.is_frozen:
+        return
+
+    # Save state dict (this should work without issues)
+    torch.save(model.state_dict(), os.path.join(checkpoints_dir, f'{prefix}current_state_dict.pth'))
+    torch.save(model.state_dict(), os.path.join(checkpoints_dir, f'{prefix}epoch_{epoch:04d}_iter_{total_steps:06d}_state_dict.pth'))
     
-    def __enter__(self):
-        self.start_time = time.time()
-        return self
-    
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self.elapsed = time.time() - self.start_time
+    # For full model saving, temporarily remove wandb hooks to avoid pickling issues
+    try:
+        # Save full model (try to handle wandb hooks)
+        torch.save(model, os.path.join(checkpoints_dir, f'{prefix}current.pth'))
+        torch.save(model, os.path.join(checkpoints_dir, f'{prefix}epoch_{epoch:04d}_iter_{total_steps:06d}.pth'))
+    except Exception as e:
+        # If full model saving fails due to wandb hooks, just save state dict
+        print(f"Warning: Full model saving failed ({e}), saved state dict instead.")
+        print(f"Model state dict saved to: {prefix}current_state_dict.pth")
+
+
+def save_losses_to_disk(train_losses, val_losses, checkpoints_dir=None):
+    """Save training and validation losses"""
+    np.save(os.path.join(checkpoints_dir, f'train_losses.npy'), train_losses)
+    np.save(os.path.join(checkpoints_dir, f'val_losses.npy'), val_losses)
+
 
 class EarlyStopper:
-    def __init__(self, patience=1, min_delta=0):
+    """Early stopping utility"""
+    def __init__(self, patience=10, min_delta=0):
         self.patience = patience
         self.min_delta = min_delta
         self.counter = 0
-        self.min_validation_loss = float('inf')
+        self.min_validation_loss = torch.inf
 
     def early_stop(self, validation_loss):
+        if self.patience == -1:
+            return False
         if validation_loss < self.min_validation_loss:
             self.min_validation_loss = validation_loss
             self.counter = 0
@@ -36,13 +77,28 @@ class EarlyStopper:
                 return True
         return False
 
-def save_models_to_disk(models, epoch, step, checkpoints_dir):
-    for model, name in models:
-        torch.save(model.state_dict(), os.path.join(checkpoints_dir, f'{name}_{epoch}_{step}.pth'))
 
-def save_losses_to_disk(train_losses, val_losses, checkpoints_dir):
-    torch.save({'train_losses': train_losses, 'val_losses': val_losses}, 
-               os.path.join(checkpoints_dir, 'losses.pth'))
+class EMA:
+    """
+    Exponential Moving Average for model parameters
+    """
+    def __init__(self, beta=0.995):
+        super().__init__()
+        self.beta = beta
+
+    def update_model_average(self, ema_model, current_model):
+        """Update EMA model with current model parameters"""
+        for ema_params, current_params in zip(ema_model.parameters(), current_model.parameters()):
+            old_weight, up_weight = ema_params.data, current_params.data
+            ema_params.data = self.update_average(old_weight, up_weight)
+
+    def update_average(self, old, new):
+        """Update moving average"""
+        if old is None:
+            return new
+        return old * self.beta + (1 - self.beta) * new
+
+
 
 def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_summary=None, model_dir=None, loss_fn=None,
           train_subset=None,
@@ -52,15 +108,62 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
           clip_grad_max_norm=1.0,
           val_loss_fn=None,
           optimizers=None, steps_per_validation=10, max_steps=None,
+          # NEW: EMA parameters matching MMD
+          use_ema: bool = True,
+          ema_decay: float = 0.995, 
+          step_start_ema: int = 1000, 
+          update_ema_every: int = 10,
           use_amp=False,
           early_stopper_patience=-1,
           debug=False,
           tensor_args=DEFAULT_TENSOR_ARGS,
+          # WandB parameters
+          wandb_mode: str = 'disabled',
+          wandb_entity: str = None,
+          wandb_project: str = 'mmf_training',
+          wandb_group: str = None,
           **kwargs
           ):
 
     print(f'\n------- TRAINING STARTED -------\n')
-
+    
+    # Initialize wandb if enabled
+    if WANDB_AVAILABLE and wandb_mode in ['online', 'offline']:
+        wandb.init(
+            project=wandb_project,
+            entity=wandb_entity,
+            mode=wandb_mode,
+            group=wandb_group,
+            config={
+                'lr': lr,
+                'epochs': epochs,
+                'max_steps': max_steps,
+                'batch_size': train_dataloader.batch_size if train_dataloader else None,
+                'use_ema': use_ema,
+                'ema_decay': ema_decay,
+                'step_start_ema': step_start_ema,
+                'update_ema_every': update_ema_every,
+                'use_amp': use_amp,
+                'clip_grad': clip_grad,
+                'clip_grad_max_norm': clip_grad_max_norm,
+                'steps_til_summary': steps_til_summary,
+                'steps_til_checkpoint': steps_til_checkpoint,
+                'model_dir': model_dir,
+                **kwargs
+            }
+        )
+        print(f"📊 WandB logging enabled: {wandb_project}")
+    else:
+        print(f"📊 WandB logging disabled")
+    
+    print(f"Training Configuration:")
+    ema_model = None
+    if use_ema:
+        # Exponential moving average model
+        ema = EMA(beta=ema_decay)
+        ema_model = copy.deepcopy(model)
+        print(f"  EMA enabled: {use_ema}")
+    
     # Model optimizers
     if optimizers is None:
         optimizers = [torch.optim.Adam(lr=lr, params=model.parameters())]
@@ -87,7 +190,11 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
     train_steps_current = 0
 
     # save models before training
-    save_models_to_disk([(model, 'model')], 0, 0, checkpoints_dir)
+    save_models_to_disk([(model, 'model'), (ema_model, 'ema_model')], 0, 0, checkpoints_dir)
+
+    # Watch model with wandb
+    if WANDB_AVAILABLE and wandb.run is not None:
+        wandb.watch(model, log='all', log_freq=steps_til_summary)
 
     with tqdm(total=len(train_dataloader) * epochs, mininterval=1 if debug else 60) as pbar:
         train_losses_l = []
@@ -120,6 +227,20 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                     print(f"train_steps_current: {train_steps_current}")
                     print(f"Train loss: {train_loss_batch:.6f}")
                     print(f"t_training_loss: {t_training_loss.elapsed:.4f} sec")
+                    if use_ema:
+                        print(f"EMA status: {'Active' if train_steps_current >= step_start_ema else 'Warming up'}")
+                    
+                    # Log to wandb
+                    if WANDB_AVAILABLE and wandb.run is not None:
+                        wandb.log({
+                            'train/loss': train_loss_batch.item(),
+                            'train/step': train_steps_current,
+                            'train/epoch': epoch,
+                            'train/learning_rate': optimizers[0].param_groups[0]['lr'],
+                            'train/time_per_step': t_training_loss.elapsed,
+                            'train/ema_active': train_steps_current >= step_start_ema if use_ema else False,
+                            **{f'train/{k}': v for k, v in train_losses_log.items()}
+                        }, step=train_steps_current)
 
                 ####################################################################################################
                 # OPTIMIZE TRAIN LOSS BATCH
@@ -142,6 +263,16 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
 
                     scaler.update()
 
+                    # NEW: EMA update (matching MMD implementation)
+                    if ema_model is not None and ema is not None:
+                        if train_steps_current % update_ema_every == 0:
+                            if train_steps_current < step_start_ema:
+                                # Reset EMA parameters during warmup
+                                ema_model.load_state_dict(model.state_dict())
+                            else:
+                                # Update EMA with current model
+                                ema.update_model_average(ema_model, model)
+
                 if train_steps_current % steps_til_summary == 0:
                     print(f"t_training_optimization: {t_training_optimization.elapsed:.4f} sec")
 
@@ -163,7 +294,14 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                         if train_steps_current % steps_til_summary == 0:
                             print(f"Validation loss: {val_loss_avg:.6f}")
                         
-                        if early_stopper.early_stop(val_loss_avg):
+                        # Log validation to wandb
+                        if WANDB_AVAILABLE and wandb.run is not None:
+                            wandb.log({
+                                'val/loss': val_loss_avg,
+                                'val/step': train_steps_current,
+                            }, step=train_steps_current)
+                        
+                        if early_stopper_patience > 0 and early_stopper.early_stop(val_loss_avg):
                             print("Early stopping triggered")
                             stop_training = True
                     
@@ -175,7 +313,8 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                 ####################################################################################################
                 # SAVING
                 if (steps_til_checkpoint is not None) and (train_steps_current % steps_til_checkpoint == 0):
-                    save_models_to_disk([(model, 'model')],
+                    # save models
+                    save_models_to_disk([(model, 'model'), (ema_model, 'ema_model')],
                                         epoch, train_steps_current, checkpoints_dir)
                     save_losses_to_disk(train_losses_l, validation_losses_l, checkpoints_dir)
 
@@ -188,9 +327,23 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
             if stop_training or (max_steps is not None and train_steps_current == max_steps):
                 break
 
+        # Update ema model at the end of training
+        if ema_model is not None and ema is not None:
+            if train_steps_current < step_start_ema:
+                # Reset EMA parameters
+                ema_model.load_state_dict(model.state_dict())
+            else:
+                # Final EMA update
+                ema.update_model_average(ema_model, model)
+
         # Save model at end of training
-        save_models_to_disk([(model, 'model')],
+        save_models_to_disk([(model, 'model'), (ema_model, 'ema_model')],
                             epoch, train_steps_current, checkpoints_dir)
         save_losses_to_disk(train_losses_l, validation_losses_l, checkpoints_dir)
 
-        print(f'\n------- TRAINING FINISHED -------') 
+        # Finish wandb run
+        if WANDB_AVAILABLE and wandb.run is not None:
+            wandb.finish()
+
+        print(f'\n------- TRAINING FINISHED -------')
+        
