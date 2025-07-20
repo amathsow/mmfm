@@ -17,15 +17,15 @@ SEED=42
 
 # Enhanced Flow Matching parameters
 N_FLOW_STEPS=25
-SIGMA_MIN=0.001  
+SIGMA_MIN=0.001  # 
 BATCH_SIZE=128
-LR=3e-4
-NUM_TRAIN_STEPS=500000
+LR=1e-4 
+NUM_TRAIN_STEPS=200000
 
 # NEW: Enhanced Flow Matching Features
 INTERPOLATION_SCHEME="linear"  # Options: "linear", "trigonometric", "polynomial"
-MAX_GRAD_NORM=""  # Set to 1.0 for gradient clipping, empty for none
-USE_CORRECTED_LOSS=true  # Use enhanced corrected loss implementation
+MAX_GRAD_NORM="1.0"  # ENABLED: Gradient clipping for stability
+USE_CORRECTED_LOSS=true  
 ENABLE_ADDITIONAL_METRICS=false  # Enable detailed training metrics
 
 # Advanced ODE Integration
@@ -73,11 +73,11 @@ echo "  Flow Steps: $N_FLOW_STEPS"
 echo "  Sigma Min: $SIGMA_MIN"
 echo "  Enhanced Features:"
 echo "    Interpolation Scheme: $INTERPOLATION_SCHEME"
-echo "    Max Grad Norm: ${MAX_GRAD_NORM:-'None'}"
+echo "    Max Grad Norm: ${MAX_GRAD_NORM:-'None'} (ENABLED for stability)"
 echo "    Use Corrected Loss: $USE_CORRECTED_LOSS"
 echo "    Additional Metrics: $ENABLE_ADDITIONAL_METRICS"
 echo "  Batch Size: $BATCH_SIZE"
-echo "  Learning Rate: $LR"
+echo "  Learning Rate: $LR (REDUCED for stability)"
 echo "  Training Steps: $NUM_TRAIN_STEPS"
 echo "  Adaptive ODE: $USE_ADAPTIVE_ODE ($ODE_SOLVER_METHOD)"
 echo "  Learnable Guidance: $USE_LEARNABLE_GUIDANCE"
@@ -138,11 +138,13 @@ python mmf/scripts/train_flow_matching/train.py \
     --wandb_project="$WANDB_PROJECT"
 
 echo ""
-echo "    Training completed! Results saved to: $RESULTS_DIR"
-echo "    Enhanced features used:"
+echo "  - Training completed! Results saved to: $RESULTS_DIR"
+echo "  - Enhanced features used:"
 echo "  - Adaptive ODE integration with $ODE_SOLVER_METHOD solver"
 echo "  - Enhanced Flow Matching with $INTERPOLATION_SCHEME interpolation"
 echo "  - Corrected loss implementation: $USE_CORRECTED_LOSS"
+echo "  - Stable training with gradient clipping (norm=${MAX_GRAD_NORM})"
+echo "  - Conservative learning rate: $LR"
 echo "  - Learnable guidance scaling with neural networks"
 echo "  - Context-aware guidance scheduling ($GUIDANCE_SCHEDULE_TYPE)"
 echo "  - Temporal smoothing and adaptive clipping"
