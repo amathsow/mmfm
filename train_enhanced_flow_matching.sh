@@ -19,24 +19,24 @@ SEED=42
 N_FLOW_STEPS=25
 SIGMA_MIN=0.001  # 
 BATCH_SIZE=128
-LR=1e-4 
-NUM_TRAIN_STEPS=200000
+LR=3e-5  
+NUM_TRAIN_STEPS=300000  # 
 
 # NEW: Enhanced Flow Matching Features
 INTERPOLATION_SCHEME="linear"  # Options: "linear", "trigonometric", "polynomial"
-MAX_GRAD_NORM="1.0"  # ENABLED: Gradient clipping for stability
+MAX_GRAD_NORM="0.5"  # TIGHTER: Reduced from 1.0 to 0.5 for better stability
 USE_CORRECTED_LOSS=true  
 ENABLE_ADDITIONAL_METRICS=false  # Enable detailed training metrics
 
 # Advanced ODE Integration
 USE_ADAPTIVE_ODE=true
-ODE_SOLVER_METHOD="dopri5"
+ODE_SOLVER_METHOD="dopri5" # Options: "dopri5", "rk4", "adaptive_heun", "euler"
 ODE_RTOL=1e-5
 ODE_ATOL=1e-7
 ODE_FALLBACK_METHOD="adaptive_heun"
 
-# Learnable Guidance (simplified for better performance)
-USE_LEARNABLE_GUIDANCE=false  # DISABLE for now to focus on core performance
+# Learnable Guidance (DISABLED for stability)
+USE_LEARNABLE_GUIDANCE=false  
 GUIDANCE_TIME_EMBED_DIM=32
 GUIDANCE_HIDDEN_DIM=64
 GUIDANCE_MIN_SCALE=0.0
@@ -54,8 +54,8 @@ GUIDANCE_END_FRACTION=1.0
 GUIDANCE_INTENSITY_CURVE="constant"  # CHANGED from "increasing" to "constant"
 GUIDANCE_CONTEXT_SENSITIVITY=1.0
 
-# EMA parameters (matching MMD)
-USE_EMA=true
+# EMA parameters - 🔧 CRITICAL for stability
+USE_EMA=true  # 🔧 ENSURE EMA is enabled
 EMA_DECAY=0.995
 STEP_START_EMA=1000
 UPDATE_EMA_EVERY=10
@@ -73,16 +73,16 @@ echo "  Flow Steps: $N_FLOW_STEPS"
 echo "  Sigma Min: $SIGMA_MIN"
 echo "  Enhanced Features:"
 echo "    Interpolation Scheme: $INTERPOLATION_SCHEME"
-echo "    Max Grad Norm: ${MAX_GRAD_NORM:-'None'} - ENABLED for stability"
+echo "    Max Grad Norm: $MAX_GRAD_NORM - TIGHTER for stability"
 echo "    Use Corrected Loss: $USE_CORRECTED_LOSS"
 echo "    Additional Metrics: $ENABLE_ADDITIONAL_METRICS"
 echo "  Batch Size: $BATCH_SIZE"
-echo "  Learning Rate: $LR - REDUCED for stability"
-echo "  Training Steps: $NUM_TRAIN_STEPS"
+echo "  Learning Rate: $LR - MUCH MORE CONSERVATIVE for stability"
+echo "  Training Steps: $NUM_TRAIN_STEPS - INCREASED for lower LR"
 echo "  Adaptive ODE: $USE_ADAPTIVE_ODE - method: $ODE_SOLVER_METHOD"
 echo "  Learnable Guidance: $USE_LEARNABLE_GUIDANCE"
 echo "  Guidance Scheduling: $USE_GUIDANCE_SCHEDULING - type: $GUIDANCE_SCHEDULE_TYPE"
-echo "  EMA: $USE_EMA - decay: $EMA_DECAY"
+echo "  EMA: $USE_EMA - decay: $EMA_DECAY - CRITICAL for stability"
 echo ""
 
 # Create results directory

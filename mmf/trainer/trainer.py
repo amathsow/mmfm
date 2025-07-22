@@ -169,7 +169,8 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
         optimizers = [torch.optim.Adam(lr=lr, params=model.parameters())]
 
     # Automatic Mixed Precision
-    scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    #scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
+    scaler = torch.amp.GradScaler(device=tensor_args['device'], enabled=use_amp)
 
     if val_dataloader is not None:
         assert val_loss_fn is not None, "If validation set is passed, have to pass a validation loss_fn!"

@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Dict, List, Any, Tuple
 import concurrent.futures
 import multiprocessing as mp
+import glob
 
 # Add the root directory to the path for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -266,8 +267,13 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
                 raise ValueError(f"Unknown MMD planner class: {planner_class}")
         
         elif planner_type == "MMF":
-            # Set model directory (use the latest trained model)
-            model_dir = "logs/0"  # Use the trained model directory
+            # Set model directory dynamically to the latest training run
+            log_dirs = glob.glob("logs/enhanced_flow_matching_*")
+            if not log_dirs:
+                raise FileNotFoundError("No MMF training logs found!")
+            model_dir = max(log_dirs, key=os.path.getmtime)
+            model_dir = os.path.join(model_dir, "42") # Assumes seed is 42
+            print(f"✅ Using latest MMF model from: {model_dir}")
             
             # Use the detected device string
             device_str_mmf = str(tensor_args['device']).split(':')[0]  # Extract 'cpu' or 'cuda'
@@ -305,15 +311,19 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
                         planner_alg='flow_matching',
                         device=device_str_mmf,
                         tensor_args=tensor_args,
-                        # Enhanced Guidance parameters (matching MMD capabilities)
-                        use_guidance=True,              # Enable guidance like MMD
-                        n_flow_steps=25,                # Match MMD's 25 diffusion steps
-                        n_guide_steps=2,                # Match MMD's 2 guidance steps per step
-                        guide_scale=1.0,                # Base guidance scale
-                        start_guide_fraction=0.8,       # Match MMD's 80% start (step 20/25)
-                        env=env,                        # ✅ Pass environment
-                        robot=robot,                    # ✅ Pass robot
-                        task=task,                      # ✅ Pass task
+                        # Use conservative parameters for inference
+                        use_guidance=True,
+                        n_flow_steps=25,
+                        n_guide_steps=2,
+                        guide_scale=1.0,
+                        start_guide_fraction=0.8,
+                        # DISABLE advanced features for a fair speed comparison
+                        use_adaptive_ode=False,
+                        use_learnable_guidance=False,
+                        use_guidance_scheduling=False,
+                        env=env,
+                        robot=robot,
+                        task=task,
                         **kwargs
                     )
                 except Exception as e:
@@ -325,11 +335,15 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
                         device=device_str_mmf,
                         tensor_args=tensor_args,
                         # Still use guidance parameters matching MMD
-                        use_guidance=True,              # Keep guidance enabled
-                        n_flow_steps=25,                # Match MMD's 25 steps
-                        n_guide_steps=2,                # Match MMD's 2 guidance steps
-                        guide_scale=1.0,                # Base guidance scale
-                        start_guide_fraction=0.8,       # Match MMD's 80% start
+                        use_guidance=True,
+                        n_flow_steps=25,
+                        n_guide_steps=2,
+                        guide_scale=1.0,
+                        start_guide_fraction=0.8,
+                        # DISABLE advanced features for a fair speed comparison
+                        use_adaptive_ode=False,
+                        use_learnable_guidance=False,
+                        use_guidance_scheduling=False,
                         env=env,                        # ✅ Still pass environment
                         robot=robot,                    # ✅ Still pass robot
                         task=task,                      # ✅ Still pass task
@@ -820,10 +834,10 @@ if __name__ == "__main__":
     print(f"{GREEN}Starting MMF vs MMD Comparison Experiment{RESET}")
     
     # Configuration
-    num_problems = 10  # Increased for better statistics
-    environments = ["EnvConveyor2D"]  # Start with one environment
-    mmd_planner_classes = ["MPD"]  # Start with simpler planner
-    mmf_planner_classes = ["FlowMatchingPlanner"]  # Start with simpler planner
+    num_problems = 5  # Use 5 problems for a quick but meaningful comparison
+    environments = ["EnvConveyor2D"]
+    mmd_planner_classes = ["MPD"]
+    mmf_planner_classes = ["FlowMatchingPlanner"]
     
     print(f"Configuration:")
     print(f"  Number of problems: {num_problems}")
@@ -835,7 +849,7 @@ if __name__ == "__main__":
     mmd_trained_models_dir = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'mmd', 'data_trained_models')
     
     # Find the latest MMF checkpoint dynamically
-    mmf_checkpoint_dir = "logs/0/checkpoints"
+    mmf_checkpoint_dir = "logs/enhanced_flow_matching_20250720_225252/42/checkpoints"
     mmf_model_path = None
     if os.path.exists(mmf_checkpoint_dir):
         checkpoint_files = [f for f in os.listdir(mmf_checkpoint_dir) if f.endswith('.pth')]

@@ -26,19 +26,44 @@ This project implements an advanced flow matching approach for multi-robot motio
 # Ensure you have:
 # - NVIDIA GPU with drivers installed
 # - CUDA 12.1+ compatible PyTorch
-# - Conda environment with dependencies
+# - Git for cloning repositories
 ```
 
-### 2. Environment Setup
+### 2. Clone Dependencies
 ```bash
-# Activate the mmd conda environment
+# NOTE: Replace 'your-username' with actual GitHub usernames/organizations
+
+# 1. Clone the MMD repository (required dependency)
+git clone git@github.com:yoraish/mmd.git
+cd mmd
+
+# 2. Clone this MMF repository in the same parent directory
+cd ..
+git clone https://github.com/amathsow/mmfm.git
+cd mmfm
+
+# Your directory structure should look like:
+# parent_directory/
+# ├── mmd/           # MMD repository (required)
+# └── mmfm/          # This MMF repository
+```
+
+**Why MMD is Required:**
+- MMF uses MMD's `TemporalUNet` architecture as its neural network backbone
+- Training infrastructure and experiment launcher from MMD
+- Shared conda environment and dependencies
+- For comparison experiments (MMF vs MMD performance)
+
+### 3. Environment Setup
+```bash
+# Activate the mmd conda environment (shared with MMD)
 conda activate mmd
 
 # Verify GPU is available
 python -c "import torch; print(f'CUDA available: {torch.cuda.is_available()}')"
 ```
 
-### 3. Path Configuration
+### 4. Path Configuration
 ```bash
 # Add to your ~/.bashrc or run each time:
 export PYTHONPATH=/path/to/your/mmfm:$PYTHONPATH
@@ -47,7 +72,7 @@ export PYTHONPATH=/path/to/your/mmfm:$PYTHONPATH
 export PYTHONPATH=/home/amath/Documents/challenges/mmfm:$PYTHONPATH
 ```
 
-### 4. WandB Setup (Recommended)
+### 5. WandB Setup (Recommended)
 ```bash
 # Install wandb if needed
 pip install wandb
@@ -198,19 +223,21 @@ Future enhancements planned:
 ## Quick Start Summary
 
 ```bash
-# 1. Setup
+# 1. Clone Dependencies (one-time setup)
+# NOTE: Replace 'your-username' with actual GitHub usernames
+git clone git@github.com:yoraish/mmd.git ../mmd
+git clone https://github.com/amathsow/mmfm.git .
+
+# 2. Setup Environment
 conda activate mmd
 export PYTHONPATH=/path/to/mmfm:$PYTHONPATH
 
-# 2. Train (GPU accelerated)
+# 3. Train (GPU accelerated)
 ./train_enhanced_flow_matching.sh
 
-# 3. Monitor
-# - WandB dashboard for metrics
-# - nvidia-smi for GPU usage
-# - Training loss should decrease from ~2.17 to <1.0
 
-# 4. Compare
+
+# 5. Compare
 python mmf/scripts/comparison/compare_mmf_vs_mmd.py
 ```
 
