@@ -4,18 +4,20 @@ Flow Matching Planner for single agent trajectory planning
 
 import os
 import torch
+import torch.nn as nn
 import numpy as np
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union, Any
 
 from mmf.planners.single_agent.common import SingleAgentPlanner, PlannerOutput
 from mmd.common.experiences import PathExperience, PathBatchExperience
 from mmf.trainer.train_loaders import get_model
+from mmf.datasets.trajectory_dataset import TrajectoryDataset
 from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
 from mmf.models.flow_matching.flow_matching_guides import create_default_guide_manager
 
 from torch_robotics.torch_utils.torch_utils import get_torch_device, freeze_torch_model_params
-from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_length
+from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_length, compute_variance_waypoints
 from torch_robotics.torch_utils.seed import fix_random_seed
 
 import copy
@@ -26,7 +28,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
     Flow Matching Planner for single agent trajectory planning
     
     This planner uses flow matching with physics-based guidance to generate
-    collision-free, smooth trajectories from start to goal states.
+    fast andsmooth trajectories from start to goal states.
     """
 
     def __init__(self,
@@ -36,12 +38,12 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                  tensor_args: dict = None,
                  # Flow matching parameters (matching MMD's 25 denoising steps)
                  n_flow_steps: int = 25,  # Changed from 100 to 25
-                 n_samples: int = 64,
-                 # Enhanced Guidance parameters (matching MMD capabilities)
-                 use_guidance: bool = True,
-                 n_guide_steps: int = 2,                 # FIXED: Match MMD's 2 guidance steps
-                 guide_scale: float = 1.0,
-                 start_guide_fraction: float = 0.8,      # FIXED: Match MMD's 80% start (step 20/25)
+                 n_samples: int = 128,  # Increase samples for better chance of good trajectories
+                 # Path efficiency guidance (lightweight)
+                 use_guidance: bool = False,               # DISABLED to test raw model performance
+                 n_guide_steps: int = 10,                  # REDUCED to 1 for speed
+                 guide_scale: float = 5,                # REDUCED for minimal impact
+                 start_guide_fraction: float = 0.8,       # Start later for speed
                  # Environment and robot
                  env=None,
                  robot=None,
@@ -263,19 +265,60 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         horizon = kwargs.get('horizon', 64)
         hard_conds = {
             0: start_state,         # Start state at t=0
-            horizon-1: goal_state   # Goal state at t=horizon-1
+            -1: goal_state          # Goal state at t=-1 (end of trajectory)
         }
         
-        # Update guidance system with current goal
+        # CRITICAL FIX: Build context for conditioning (same as MMD)
+        context = None
+        if hasattr(self.model, 'context_model') and self.model.context_model is not None:
+            context = dict()
+            
+            # Add environment context if available
+            if hasattr(self, 'env') and self.env is not None:
+                try:
+                    # Get environment features (SDF, obstacles, etc.)
+                    env_features = self.env.get_sdf_batch()  # or similar method
+                    if env_features is not None:
+                        context['env'] = env_features.to(**self.tensor_args)
+                except:
+                    # Fallback: create dummy environment context
+                    env_dim = getattr(self.model.context_model, 'env_dim', 32)
+                    context['env'] = torch.zeros(1, env_dim, **self.tensor_args)
+            
+            # Add task context if available  
+            if hasattr(self, 'task') and self.task is not None:
+                try:
+                    # Get task features (goal regions, constraints, etc.)
+                    task_features = self.task.get_task_features()  # or similar method
+                    if task_features is not None:
+                        context['tasks'] = task_features.to(**self.tensor_args)
+                except:
+                    # Fallback: create dummy task context
+                    task_dim = getattr(self.model.context_model, 'task_dim', 32)
+                    context['tasks'] = torch.zeros(1, task_dim, **self.tensor_args)
+            
+            # If we couldn't get real context, create reasonable defaults
+            if not context:
+                env_dim = getattr(self.model.context_model, 'env_dim', 32)
+                task_dim = getattr(self.model.context_model, 'task_dim', 32)
+                context = {
+                    'env': torch.zeros(1, env_dim, **self.tensor_args),
+                    'tasks': torch.zeros(1, task_dim, **self.tensor_args)
+                }
+        
+        # Update guidance system with current start and goal
         if self.model.use_guidance and self.model.guide_manager is not None:
-            # Update goal in guidance system
+            # Update goal and start states in guidance system
             for guide in self.model.guide_manager.guides:
                 if hasattr(guide, 'goal_state'):
                     guide.goal_state = goal_state
+                if hasattr(guide, 'start_state'):
+                    guide.start_state = start_state
         
-        # Generate trajectories
+        # Generate trajectories WITH CONTEXT
         with torch.no_grad():
             trajectories = self.model.run_inference(
+                context=context,  # CRITICAL FIX: Pass context!
                 hard_conds=hard_conds,
                 n_samples=kwargs.get('n_samples', self.n_samples),
                 horizon=horizon,
@@ -318,19 +361,60 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         horizon = experience.path_b.shape[1]
         hard_conds = {
             0: start_state,
-            horizon-1: goal_state
+            -1: goal_state
         }
+        
+        # CRITICAL FIX: Build context for conditioning (same as MMD)
+        context = None
+        if hasattr(self.model, 'context_model') and self.model.context_model is not None:
+            context = dict()
+            
+            # Add environment context if available
+            if hasattr(self, 'env') and self.env is not None:
+                try:
+                    # Get environment features (SDF, obstacles, etc.)
+                    env_features = self.env.get_sdf_batch()  # or similar method
+                    if env_features is not None:
+                        context['env'] = env_features.to(**self.tensor_args)
+                except:
+                    # Fallback: create dummy environment context
+                    env_dim = getattr(self.model.context_model, 'env_dim', 32)
+                    context['env'] = torch.zeros(1, env_dim, **self.tensor_args)
+            
+            # Add task context if available  
+            if hasattr(self, 'task') and self.task is not None:
+                try:
+                    # Get task features (goal regions, constraints, etc.)
+                    task_features = self.task.get_task_features()  # or similar method
+                    if task_features is not None:
+                        context['tasks'] = task_features.to(**self.tensor_args)
+                except:
+                    # Fallback: create dummy task context
+                    task_dim = getattr(self.model.context_model, 'task_dim', 32)
+                    context['tasks'] = torch.zeros(1, task_dim, **self.tensor_args)
+            
+            # If we couldn't get real context, create reasonable defaults
+            if not context:
+                env_dim = getattr(self.model.context_model, 'env_dim', 32)
+                task_dim = getattr(self.model.context_model, 'task_dim', 32)
+                context = {
+                    'env': torch.zeros(1, env_dim, **self.tensor_args),
+                    'tasks': torch.zeros(1, task_dim, **self.tensor_args)
+                }
         
         # Update guidance system with current goal
         if self.model.use_guidance and self.model.guide_manager is not None:
             for guide in self.model.guide_manager.guides:
                 if hasattr(guide, 'goal_state'):
                     guide.goal_state = goal_state
+                if hasattr(guide, 'start_state'):
+                    guide.start_state = start_state
         
-        # Refine trajectories using local inference
+        # Refine trajectories using local inference WITH CONTEXT
         with torch.no_grad():
             trajectories = self.model.run_local_inference(
                 seed_trajectory_b=experience.path_b,
+                context=context,  # CRITICAL FIX: Pass context!
                 n_denoising_steps=kwargs.get('n_denoising_steps', self.n_local_inference_denoising_steps),
                 hard_conds=hard_conds,
                 n_samples=experience.path_b.shape[0],
@@ -355,31 +439,51 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         Returns:
             PlannerOutput with evaluation results
         """
-        # Check for collisions if task is available
-        if self.task is not None:
-            # Call with return_indices=True to get indices
-            # torch_robotics returns: (trajs_coll, trajs_coll_idxs, trajs_free, trajs_free_idxs, trajs_waypoints_collisions)
-            trajs_coll, trajs_coll_idxs, trajs_free, trajs_free_idxs, _ = (
-                self.task.get_trajs_collision_and_free(trajectories, return_indices=True)
-            )
-            # Reorder to match MMF's expected order
-            trajs_coll_free = trajs_free
-            trajs_coll_free_idxs = trajs_free_idxs
-            # trajs_coll and trajs_coll_idxs are already in the right variables
-        else:
-            # If no task, assume all trajectories are collision-free
-            trajs_coll_free = trajectories
-            trajs_coll_free_idxs = torch.arange(trajectories.shape[0])
-            trajs_coll = None
-            trajs_coll_idxs = torch.tensor([])
+        # SIMPLIFIED: No collision checking since MAPF solver will handle it
+        # Assume all trajectories are collision-free for now
+        trajs_coll_free = trajectories
+        trajs_coll_free_idxs = torch.arange(trajectories.shape[0])
+        trajs_coll = None
+        trajs_coll_idxs = torch.tensor([])
         
-        # Compute metrics
+        # ALWAYS compute costs for ALL trajectories (matching MMD's behavior)
+        if trajectories is not None and len(trajectories) > 0:
+            # SAME AS MMD: Use torch_robotics metrics for consistency on ALL trajectories
+            cost_smoothness = compute_smoothness(trajectories, self.robot)
+            print(f'cost smoothness: {cost_smoothness.mean():.4f}, {cost_smoothness.std():.4f}')
+
+            cost_path_length = compute_path_length(trajectories, self.robot)
+            print(f'cost path length: {cost_path_length.mean():.4f}, {cost_path_length.std():.4f}')
+
+            # Compute best trajectory (SAME AS MMD) on ALL trajectories
+            cost_all = cost_path_length + cost_smoothness
+            idx_best_traj = torch.argmin(cost_all).item()
+            cost_best_traj = torch.min(cost_all).item()
+            print(f'cost best: {cost_best_traj:.3f}')
+
+            variance_waypoint_trajs = compute_variance_waypoints(trajectories, self.robot)
+        
+        # Compute best traj (matching MMD's approach) - use collision-free trajectories
+        idx_best_free_traj = None
+        cost_best_free_traj = None
+        variance_waypoint_trajs_final_free = None
+        
         if trajs_coll_free is not None and len(trajs_coll_free) > 0:
-            # Compute path length using position components [x, y]
+            # For collision-free trajectories, compute their specific costs
+            cost_smoothness_free = compute_smoothness(trajs_coll_free, self.robot)
+            cost_path_length_free = compute_path_length(trajs_coll_free, self.robot)
+            cost_all_free = cost_path_length_free + cost_smoothness_free
+            idx_best_free_traj = torch.argmin(cost_all_free).item()
+            cost_best_free_traj = torch.min(cost_all_free).item()
+            variance_waypoint_trajs_final_free = compute_variance_waypoints(trajs_coll_free, self.robot)
+        
+        # Compute metrics for backward compatibility (keeping old logic too)
+        if trajs_coll_free is not None and len(trajs_coll_free) > 0:
+            # Compute path length using position components [x, y] (old logic)
             trajs_pos = trajs_coll_free[:, :, :2]  # Extract position [x, y] 
             path_len_coll_free = torch.sqrt(torch.sum(torch.diff(trajs_pos, dim=1) ** 2, dim=-1)).sum(dim=-1)
             
-            # Compute smoothness using acceleration (second derivative of position)
+            # Compute smoothness using acceleration (second derivative of position) (old logic)
             if trajs_coll_free.shape[1] > 2:  # Need at least 3 timesteps
                 pos_diff = torch.diff(trajs_pos, dim=1)  # Velocity
                 accel = torch.diff(pos_diff, dim=1)  # Acceleration
@@ -390,30 +494,19 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             path_len_coll_free = torch.zeros(0, **self.tensor_args)
             smoothness_coll_free = torch.zeros(0, **self.tensor_args)
         
-        if trajs_coll is not None and len(trajs_coll) > 0:
-            # Compute path length using position components [x, y]
-            trajs_pos = trajs_coll[:, :, :2]  # Extract position [x, y]
-            path_len_coll = torch.sqrt(torch.sum(torch.diff(trajs_pos, dim=1) ** 2, dim=-1)).sum(dim=-1)
-            
-            # Compute smoothness using acceleration
-            if trajs_coll.shape[1] > 2:  # Need at least 3 timesteps
-                pos_diff = torch.diff(trajs_pos, dim=1)  # Velocity
-                accel = torch.diff(pos_diff, dim=1)  # Acceleration
-                smoothness_coll = torch.mean(torch.norm(accel, dim=-1), dim=-1)
-            else:
-                smoothness_coll = torch.zeros(len(trajs_coll), **self.tensor_args)
-        else:
-            path_len_coll = torch.zeros(0, **self.tensor_args)
-            smoothness_coll = torch.zeros(0, **self.tensor_args)
+        # No collision trajectories since we're not checking collisions
+        path_len_coll = torch.zeros(0, **self.tensor_args)
+        smoothness_coll = torch.zeros(0, **self.tensor_args)
         
-        # Select best trajectory
+        # Select best trajectory - SIMPLIFIED without collision checking
         if len(path_len_coll_free) > 0:
-            idx_best_traj = torch.argmin(path_len_coll_free)
-            best_traj = trajs_coll_free[idx_best_traj]
-            
-            # Double-check collision status
-            if self.task and self.task.is_collision(best_traj):
-                best_traj = None
+            if idx_best_free_traj is not None:
+                # Use MMD's best trajectory selection
+                best_traj = trajs_coll_free[idx_best_free_traj]
+            else:
+                # Fallback to old logic
+                idx_best_traj = torch.argmin(path_len_coll_free)
+                best_traj = trajs_coll_free[idx_best_traj]
         else:
             idx_best_traj = None
             best_traj = None

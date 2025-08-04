@@ -1,0 +1,102 @@
+#!/bin/bash
+
+# Flow Matching Training Script, in this script, we change the the problem name
+# We use several problem names: EnvEmpty2D-RobotPlanarDisk, EnvConveyor2D-RobotPlanarDisk, EnvHighways2D-RobotPlanarDisk, etc.
+
+
+set -e  
+
+echo "==================================================="
+echo " Starting Flow Matching Training"
+echo "==================================================="
+
+
+
+# Verify GPU availability
+echo "Checking GPU availability..."
+if command -v nvidia-smi &> /dev/null; then
+    nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv
+    echo "GPU available"
+else
+    echo " No GPU detected, using CPU"
+fi
+
+# Set training parameters with OPTIMIZED configuration for SPEED
+BATCH_SIZE=64          
+NUM_TRAIN_STEPS=500000   
+LR=3e-4                 
+USE_EMA=true            
+SIGMA_MIN=0.0001         
+WANDB_PROJECT="mmf"
+
+# UNet architecture parameters 
+UNET_INPUT_DIM=32      
+UNET_DIM_MULTS_OPTION=0  
+
+# gradient clipping and weight decay
+CLIP_GRAD_NORM=0.5      
+WEIGHT_DECAY=1e-5       
+
+echo "  Starting Training with Flow Matching Model..."
+echo "  Dataset: $DATASET_SUBDIR"
+echo "  UNet Input Dim: $UNET_INPUT_DIM"
+echo "  UNet Architecture: Simple (1,2,4)"
+echo "  Flow Steps: 25"
+echo "  Batch Size: $BATCH_SIZE"
+echo "  Learning Rate: $LR"
+echo "  Training Steps: $NUM_TRAIN_STEPS"
+echo "  EMA: $USE_EMA"
+echo "  Sigma Min: $SIGMA_MIN"
+echo "  Validation: Every 100 steps"
+echo "  Summary: Every 5000 steps"
+echo "  LR Scheduler: Cosine Annealing"
+echo "  Sigma Scheduler: Linear Decay"
+echo "  Gradient Clipping: $CLIP_GRAD_NORM"
+echo "  Weight Decay: $WEIGHT_DECAY"
+
+# Activate conda environment
+echo "🔧 Activating conda environment..."
+source ~/miniconda3/etc/profile.d/conda.sh
+conda activate mmd
+
+# Set environment variables
+export PYTHONPATH="${PYTHONPATH}:$(pwd)"
+export HDF5_USE_FILE_LOCKING=FALSE
+
+# Set dataset
+DATASET_SUBDIR="EnvDropRegion2D-RobotPlanarDisk"
+
+echo "Training Flow Matching model on $DATASET_SUBDIR dataset..."
+
+# Run training with FIXED model and parameters
+python mmf/scripts/train_flow_matching/train.py \
+    --dataset_subdir "$DATASET_SUBDIR" \
+    --include_velocity=true \
+    --model_class="FlowMatchingModel" \
+    --n_flow_steps=25 \
+    --sigma_min=$SIGMA_MIN \
+    --unet_input_dim=$UNET_INPUT_DIM \
+    --unet_dim_mults_option=$UNET_DIM_MULTS_OPTION \
+    --loss_class="FlowMatchingLoss" \
+    --loss_type="flow_matching" \
+    --batch_size=$BATCH_SIZE \
+    --lr=$LR \
+    --num_train_steps=$NUM_TRAIN_STEPS \
+    --use_ema=$USE_EMA \
+    --ema_decay=0.995 \
+    --step_start_ema=1000 \
+    --update_ema_every=10 \
+    --use_amp=false \
+    --steps_til_summary=1000 \
+    --summary_class="SummaryTrajectoryGeneration" \
+    --steps_til_ckpt=5000 \
+    --device="cuda" \
+    --debug=false \
+    --seed=42 \
+    --results_dir="logs" \
+    --wandb_mode="online" \
+    --wandb_project=$WANDB_PROJECT
+
+echo "   Training completed!"
+echo "   Check logs in the 'logs' directory"
+echo "   View training progress on Weights & Biases" 

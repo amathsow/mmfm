@@ -1,3 +1,4 @@
+""" this is the trainer for the flow matching model """
 
 import copy
 from math import ceil
@@ -107,7 +108,7 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
           clip_grad=False,
           clip_grad_max_norm=1.0,
           val_loss_fn=None,
-          optimizers=None, steps_per_validation=10, max_steps=None,
+          optimizers=None, steps_per_validation=100, max_steps=None,
           # NEW: EMA parameters matching MMD
           use_ema: bool = True,
           ema_decay: float = 0.995, 
@@ -122,6 +123,10 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
           wandb_entity: str = None,
           wandb_project: str = 'mmf_training',
           wandb_group: str = None,
+          # Scheduler parameters
+          use_scheduler: bool = False,
+          scheduler_T_max: int = 1000,
+          scheduler_eta_min: float = 0.01,
           **kwargs
           ):
 
@@ -167,6 +172,21 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
     # Model optimizers
     if optimizers is None:
         optimizers = [torch.optim.Adam(lr=lr, params=model.parameters())]
+    # Learning rate scheduler
+    scheduler = None
+    if use_scheduler and optimizers:
+        T_max = scheduler_T_max or (epochs * len(train_dataloader) if train_dataloader else 1000)
+        eta_min = scheduler_eta_min or lr * 0.01
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizers[0], T_max=T_max, eta_min=eta_min
+        )
+        print(f"  📈 Cosine LR scheduler: T_max={T_max}, eta_min={eta_min}")
+    else:
+        print(f"  📈 No LR scheduler")
+
+    # No sigma scheduling - keep sigma_min constant
+    print(f"  🔧 Sigma_min: {model.sigma_min if hasattr(model, 'sigma_min') else 'N/A'} (constant)")
+
 
     # Automatic Mixed Precision
     #scaler = torch.cuda.amp.GradScaler(enabled=use_amp)
@@ -209,9 +229,21 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                 with TimerCUDA() as t_training_loss:
                     train_batch_dict = dict_to_device(train_batch_dict, tensor_args['device'])
 
+                    # Extract hard conditioning from the batch
+                    # This is a critical step to ensure the model learns to respect start/goal constraints
+                    hard_conds = {
+                        0: train_batch_dict['traj_normalized'][:, 0, :],  # FIXED: use 'traj_normalized'
+                        -1: train_batch_dict['traj_normalized'][:, -1, :]  # FIXED: use 'traj_normalized'
+                    }
+
                     # Compute losses
                     with torch.autocast(device_type='cuda', dtype=torch.float16, enabled=use_amp):
-                        train_losses, train_losses_info = loss_fn(model, train_batch_dict, train_subset.dataset)
+                        train_losses, train_losses_info = loss_fn(
+                            model, 
+                            train_batch_dict, 
+                            train_subset.dataset, 
+                            hard_conds=hard_conds  # Pass hard conditioning to the loss function
+                        )
 
                     train_loss_batch = 0.
                     train_losses_log = {}
@@ -237,6 +269,7 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                             'train/loss': train_loss_batch.item(),
                             'train/step': train_steps_current,
                             'train/epoch': epoch,
+                            "train/sigma_min": getattr(model, "sigma_min", 0.001),
                             'train/learning_rate': optimizers[0].param_groups[0]['lr'],
                             'train/time_per_step': t_training_loss.elapsed,
                             'train/ema_active': train_steps_current >= step_start_ema if use_ema else False,
@@ -261,6 +294,18 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
 
                     for optim in optimizers:
                         scaler.step(optim)
+                    
+                    # Step the scheduler
+                    if scheduler is not None:
+                        scheduler.step()
+
+                    # Step the sigma scheduler
+                    # No sigma scheduling - keep sigma_min constant
+                    # if sigma_scheduler is not None:
+                    #     # Linear interpolation between start and end values
+                    #     progress = min(train_steps_current / sigma_scheduler["total_steps"], 1.0)
+                    #     current_sigma = sigma_scheduler["start_value"] * (1 - progress) + sigma_scheduler["end_value"] * progress
+                    #     model.sigma_min = current_sigma
 
                     scaler.update()
 
@@ -285,7 +330,19 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                         val_losses = []
                         for val_batch_dict in val_dataloader:
                             val_batch_dict = dict_to_device(val_batch_dict, tensor_args['device'])
-                            val_loss_dict, _ = val_loss_fn(model, val_batch_dict, val_subset.dataset)
+
+                            # Extract hard conditioning from validation batch
+                            hard_conds = {
+                                0: val_batch_dict['traj_normalized'][:, 0, :],  # FIXED: use 'traj_normalized'
+                                -1: val_batch_dict['traj_normalized'][:, -1, :]  # FIXED: use 'traj_normalized'
+                            }
+
+                            val_loss_dict, _ = val_loss_fn(
+                                model, 
+                                val_batch_dict, 
+                                val_subset.dataset,
+                                hard_conds=hard_conds
+                            )
                             val_loss_batch = sum(loss.mean() for loss in val_loss_dict.values())
                             val_losses.append(val_loss_batch.item())
                         

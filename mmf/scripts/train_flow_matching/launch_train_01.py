@@ -54,11 +54,12 @@ launcher = Launcher(
 
 # Dataset parameters
 dataset_subdir_l = [
-    'EnvConveyor2D-RobotPlanarDisk',  # Default dataset
+    'EnvHighways2D-RobotPlanarDisk',  # Training for Highways environment
+    # Previously completed:
+    # 'EnvConveyor2D-RobotPlanarDisk',  # Completed - moved to mmf_trained_models
     # Add more datasets as needed:
     # 'EnvEmpty2D-RobotPlanarDisk',
     # 'EnvDropRegion2D-RobotPlanarDisk', 
-    # 'EnvHighways2D-RobotPlanarDisk',
     # 'EnvEmptyNoWait2D-RobotPlanarDisk',
 ]
 
@@ -114,8 +115,8 @@ wandb_options = dict(
 ########################################################################################################################
 # RUN
 
-print(f"🚀 Enhanced Flow Matching Training Launcher")
-print(f"📊 Configuration:")
+print(f"  Flow Matching Training Launcher")
+print(f"  Configuration:")
 print(f"  Datasets: {dataset_subdir_l}")
 print(f"  UNet Architecture:")
 print(f"    Input dim: {unet_input_dim_l}")
@@ -126,17 +127,9 @@ print(f"  Training steps: {num_train_steps}")
 print(f"  Batch size: {batch_size}")
 print(f"  Learning rate: {lr}")
 
-# For full parameter sweep (uncomment if you want to test all combinations)
-# for (dataset_subdir, include_velocity, unet_input_dim, dim_mults_option, conditioning_embed_dim, 
-#      conditioning_type, self_attention, time_emb_dim, attention_num_heads, attention_dim_head,
-#      use_context, use_guidance, guide_scale, n_guide_steps, use_ema, ema_decay, 
-#      n_flow_steps, loss_type) in \
-#         product(dataset_subdir_l, include_velocity_l, unet_input_dim_l, unet_dim_mults_option_l,
-#                 conditioning_embed_dim_l, conditioning_type_l, self_attention_l, time_emb_dim_l,
-#                 attention_num_heads_l, attention_dim_head_l, use_context_l, use_guidance_l,
-#                 guide_scale_l, n_guide_steps_l, use_ema_l, ema_decay_l, n_flow_steps_l, loss_type_l):
 
-# Simplified parameter sweep (matching MMD's approach)
+
+# Simplified parameter sweep 
 for (dataset_subdir, include_velocity, use_ema, ema_decay, n_flow_steps, 
      unet_dim_mults_option) in \
         product(dataset_subdir_l, include_velocity_l, use_ema_l, ema_decay_l, 
@@ -151,7 +144,7 @@ for (dataset_subdir, include_velocity, use_ema, ema_decay, n_flow_steps,
         n_flow_steps__=n_flow_steps,
         loss_type=loss_type_l[0],  # Use first loss type
         
-        # UNet architecture parameters (simplified like MMD)
+        # UNet architecture parameters 
         unet_input_dim=unet_input_dim_l[0],
         unet_dim_mults_option__=unet_dim_mults_option,
         
@@ -177,11 +170,11 @@ for (dataset_subdir, include_velocity, use_ema, ema_decay, n_flow_steps,
         debug=False,
     )
 
-print(f"\n🎯 Total experiments to run: {len(launcher.experiments)}")
+print(f"\n  Total experiments to run: {len(launcher.experiments)}")
 
 # Optional: Print first experiment configuration for verification
 if launcher.experiments:
-    print(f"\n📋 First experiment configuration:")
+    print(f"\n  First experiment configuration:")
     first_exp = launcher.experiments[0]
     for key, value in sorted(first_exp.items()):
         if not key.startswith('_'):

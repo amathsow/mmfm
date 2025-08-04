@@ -8,6 +8,7 @@ mmd/
 # Training data and trajectories
 data_trajectories/
 data_trained_models/
+mmf_trained_models/  # MMF trained models directory
 
 # Model checkpoints and logs
 logs/
@@ -245,6 +246,12 @@ temp/
 
 # Cache files
 *.cache
+
+# Backup files
+*.backup
+*.bak
+*~
+*.orig
 
 # ===== Project Specific =====
 # Results and outputs

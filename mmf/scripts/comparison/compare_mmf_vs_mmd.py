@@ -19,6 +19,7 @@ from typing import Dict, List, Any, Tuple
 import concurrent.futures
 import multiprocessing as mp
 import glob
+from scipy.ndimage import gaussian_filter1d
 
 # Add the root directory to the path for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -173,36 +174,182 @@ def create_single_agent_planner_result(planner_name: str, trajectory: torch.Tens
     return result
 
 
-def compute_data_adherence(trajectory: torch.Tensor, environment_name: str, tensor_args: Dict) -> float:
-    """
-    Compute how well the trajectory adheres to the environment data
+def create_environment(environment_name: str, tensor_args: Dict):
+    """Create environment based on name"""
+    env_map = {
+        "EnvConveyor2D": EnvConveyor2D,
+        "EnvHighways2D": EnvHighways2D,
+        "EnvDropRegion2D": EnvDropRegion2D,
+    }
+    env_class = env_map.get(environment_name, EnvConveyor2D)  # Default to conveyor
+    return env_class(tensor_args=tensor_args)
+
+
+def create_mmd_planner(planner_class: str, environment_name: str, start_pos: torch.Tensor, goal_pos: torch.Tensor, tensor_args: Dict, **kwargs):
+    """Create MMD planner with standard parameters
     
-    Args:
-        trajectory: Trajectory [horizon, state_dim]
-        environment_name: Name of environment
-        tensor_args: Tensor arguments
-        
-    Returns:
-        float: Data adherence score
+    Note: MMD planners create their own environment internally, so we cannot
+    avoid SDF computation for MMD. However, we can reuse the environment for MMF.
     """
-    try:
-        # Create environment
-        if environment_name == "EnvConveyor2D":
-            env = EnvConveyor2D(tensor_args=tensor_args)
-        elif environment_name == "EnvHighways2D":
-            env = EnvHighways2D(tensor_args=tensor_args)
-        elif environment_name == "EnvDropRegion2D":
-            env = EnvDropRegion2D(tensor_args=tensor_args)
+    mmd_trained_models_dir = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'mmd', 'data_trained_models')
+    mmd_params = {
+        'planner_alg': 'diffusion_prior',
+        'model_id': f'{environment_name}-RobotPlanarDisk',
+        'start_state_pos': start_pos,
+        'goal_state_pos': goal_pos,
+        'device': str(tensor_args['device']).split(':')[0],
+        'trained_models_dir': mmd_trained_models_dir,
+        'results_dir': './logs/mmd_results',
+        'debug': kwargs.get('debug', False),
+        'seed': kwargs.get('seed', 0),
+        'n_samples': kwargs.get('n_samples', 64),
+        # Enable MMD guidance for fair comparison with MMF
+        'use_guide_on_extra_objects_only': False,
+        'start_guide_steps_fraction': 0.8,  # Start guidance at 80% of diffusion process
+        'n_guide_steps': 2,  # Use 2 guidance steps
+        'n_diffusion_steps_without_noise': 0,
+        'weight_grad_cost_collision': 1.0,  # Enable collision avoidance guidance
+        'weight_grad_cost_smoothness': 0.1,  # Enable smoothness guidance
+        'weight_grad_cost_constraints': 0.0,
+        'weight_grad_cost_soft_constraints': 0.0,
+        'factor_num_interpolated_points_for_collision': 8,
+        'trajectory_duration': 10.0,
+        'n_local_inference_noising_steps': 10,
+        'n_local_inference_denoising_steps': 10,
+    }
+    
+    if planner_class == "MPD":
+        return MPD(**mmd_params)
+    elif planner_class == "MPDEnsemble":
+        mmd_params['model_ids'] = (f'{environment_name}-RobotPlanarDisk',)
+        mmd_params['transforms'] = {0: torch.eye(4, device=tensor_args['device'])}
+        del mmd_params['model_id']
+        return MPDEnsemble(**mmd_params)
+    else:
+        raise ValueError(f"Unknown MMD planner class: {planner_class}")
+
+
+def create_mmf_planner(planner_class: str, tensor_args: Dict, **kwargs):
+    """Create MMF planner with standard parameters"""
+    # Find MMF model - check mmf_trained_models first, then fallback to logs
+    environment_name = kwargs.get('environment_name', 'EnvHighways2D')
+    
+    # Get the root directory (4 levels up from mmf/scripts/comparison to reach project root)
+    root_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+    
+    mmf_trained_models_dir = os.path.join(root_dir, f"mmf_trained_models/{environment_name}-RobotPlanarDisk")
+    
+    print(f" DEBUG: Root dir: {root_dir}")
+    print(f" DEBUG: Looking for MMF trained models in: {mmf_trained_models_dir}")
+    print(f" DEBUG: MMF trained models exists: {os.path.exists(mmf_trained_models_dir)}")
+    
+    if os.path.exists(mmf_trained_models_dir):
+        print(f" Using trained MMF model from: {mmf_trained_models_dir}")
+        model_dir = mmf_trained_models_dir
+    else:
+        # Fallback to logs directory in root
+        logs_pattern = os.path.join(root_dir, "logs/[0-9]*")
+        print(f" DEBUG: Looking for logs in pattern: {logs_pattern}")
+        log_dirs = glob.glob(logs_pattern)
+        print(f" DEBUG: Found log dirs: {log_dirs}")
+        if log_dirs:
+            latest_log_dir = max(log_dirs, key=os.path.getmtime)
+            model_dir = latest_log_dir
+            print(f" Using latest MMF model from logs: {model_dir}")
         else:
-            # Default to conveyor
-            env = EnvConveyor2D(tensor_args=tensor_args)
-        
-        # Compute adherence
+            model_dir = None
+            print(" No MMF model found!")
+    
+    if model_dir is None:
+        raise ValueError("No MMF model found in mmf_trained_models or logs directories")
+    
+    device_str = str(tensor_args['device']).split(':')[0]
+    
+    # Use shared environment and robot if available, otherwise create new ones
+    env = kwargs.get('shared_env')
+    robot = kwargs.get('shared_robot')
+    task = kwargs.get('shared_task')
+    
+    if env is None:
+        print(" Creating new environment for MMF...")
+        env = create_environment(kwargs.get('environment_name', 'EnvHighways2D'), tensor_args)
+    else:
+        print(" Using shared environment for MMF (no SDF recomputation)")
+    
+    if robot is None:
+        robot = RobotPlanarDisk(tensor_args=tensor_args)
+    
+    if task is None:
+        try:
+            from torch_robotics.tasks.tasks import PlanningTask
+            task = PlanningTask(env=env, robot=robot, tensor_args=tensor_args)
+        except:
+            task = None
+    
+    if planner_class == "FlowMatchingPlanner":
+        return FlowMatchingPlanner(
+            model_dir=model_dir,
+            planner_alg='flow_matching',
+            device=device_str,
+            tensor_args=tensor_args,
+            use_guidance=True,  # Enable guidance for better path efficiency
+            n_flow_steps=25,
+            n_guide_steps=2,
+            guide_scale=1.0,
+            start_guide_fraction=0.8,
+            env=env,
+            robot=robot,
+            task=task,
+            **kwargs
+        )
+    elif planner_class == "FlowMatchingEnsemble":
+        return FlowMatchingEnsemble(
+            model_dir=model_dir,
+            planner_alg='flow_matching',
+            device=device_str,
+            tensor_args=tensor_args,
+            use_guidance=True,  # Enable guidance for fair comparison with MMD
+            n_flow_steps=25,
+            n_guide_steps=2,    # Match MMD's guidance steps
+            guide_scale=1.0,    # Strong guidance like MMD
+            start_guide_fraction=0.8,  # Match MMD's start timing
+            env=env,
+            robot=robot,
+            task=task,
+            **kwargs
+        )
+    else:
+        raise ValueError(f"Unknown MMF planner class: {planner_class}")
+
+
+def extract_best_trajectory(planner_type: str, result):
+    """Extract best trajectory from planner result"""
+    if planner_type == "MMD":
+        # MMD result structure
+        if hasattr(result, 'trajs_final_free') and result.trajs_final_free is not None and len(result.trajs_final_free) > 0:
+            idx = result.idx_best_free_traj if hasattr(result, 'idx_best_free_traj') and result.idx_best_free_traj is not None else 0
+            return result.trajs_final_free[idx]
+        elif hasattr(result, 'trajs_final') and result.trajs_final is not None:
+            return result.trajs_final[0]
+    else:
+        # MMF result structure
+        if hasattr(result, 'trajs_final_coll_free') and result.trajs_final_coll_free is not None and len(result.trajs_final_coll_free) > 0:
+            idx = result.idx_best_traj if hasattr(result, 'idx_best_traj') and result.idx_best_traj is not None else 0
+            return result.trajs_final_coll_free[idx]
+        elif hasattr(result, 'trajs_final') and result.trajs_final is not None:
+            return result.trajs_final[0]
+    
+    return None
+
+
+def compute_data_adherence(trajectory: torch.Tensor, environment_name: str, tensor_args: Dict) -> float:
+    """Compute how well the trajectory adheres to the environment data"""
+    try:
+        env = create_environment(environment_name, tensor_args)
         path_pos = trajectory[:, :2]
         adherence = env.compute_traj_data_adherence(path_pos)
         return adherence.item() if hasattr(adherence, 'item') else float(adherence)
     except:
-        # If computation fails, return 0
         return 0.0
 
 
@@ -210,279 +357,29 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
                            goal_pos: torch.Tensor, environment_name: str, 
                            tensor_args: Dict, **kwargs) -> MultiAgentPlanningSingleTrialResult:
     """
-    Run a single planning trial for either MMD or MMF
-    
-    Args:
-        planner_type: "MMD" or "MMF"
-        planner_class: Specific planner class name
-        start_pos: Start position
-        goal_pos: Goal position
-        environment_name: Environment name
-        tensor_args: Tensor arguments
-        **kwargs: Additional parameters
-        
-    Returns:
-        MultiAgentPlanningSingleTrialResult: Planning result
+    Run a single planning trial for either MMD or MMF (SIMPLIFIED)
     """
     try:
         # Create planner
         if planner_type == "MMD":
-            # Set up MMD-specific parameters
-            mmd_trained_models_dir = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'mmd', 'data_trained_models')
-            mmd_params = {
-                'planner_alg': 'diffusion_prior',  # Use diffusion with guidance
-                'model_id': f'{environment_name}-RobotPlanarDisk',
-                'start_state_pos': start_pos,
-                'goal_state_pos': goal_pos,
-                'device': str(tensor_args['device']).split(':')[0],  # Use detected device (cpu/cuda)
-                'trained_models_dir': mmd_trained_models_dir,
-                'results_dir': './logs/mmd_results',
-                'debug': kwargs.get('debug', False),
-                'seed': kwargs.get('seed', 0),
-                'n_samples': kwargs.get('n_samples', 64),
-                # Enable MMD guidance for fair comparison
-                'use_guide_on_extra_objects_only': False,
-                'start_guide_steps_fraction': 0.8,  # Start guidance at 80% of steps
-                'n_guide_steps': 2,                 # Use 2 guidance steps
-                'n_diffusion_steps_without_noise': 0,
-                'weight_grad_cost_collision': 1.0,      # Enable collision avoidance
-                'weight_grad_cost_smoothness': 0.1,     # Enable smoothness
-                'weight_grad_cost_constraints': 0.0,    # No hard constraints
-                'weight_grad_cost_soft_constraints': 0.0,
-                'factor_num_interpolated_points_for_collision': 8,
-                'trajectory_duration': 10.0,
-                'n_local_inference_noising_steps': 10,
-                'n_local_inference_denoising_steps': 10,
-            }
-            
-            if planner_class == "MPD":
-                planner = MPD(**mmd_params)
-            elif planner_class == "MPDEnsemble":
-                # For ensemble, we need model_ids (tuple) and transforms
-                mmd_params['model_ids'] = (f'{environment_name}-RobotPlanarDisk',)
-                mmd_params['transforms'] = {0: torch.eye(4, device=tensor_args['device'])}
-                del mmd_params['model_id']  # Remove single model_id
-                planner = MPDEnsemble(**mmd_params)
-            else:
-                raise ValueError(f"Unknown MMD planner class: {planner_class}")
-        
+            planner = create_mmd_planner(planner_class, environment_name, start_pos, goal_pos, tensor_args, **kwargs)
         elif planner_type == "MMF":
-            # Set model directory dynamically to the latest training run
-            log_dirs = glob.glob("logs/enhanced_flow_matching_*")
-            if not log_dirs:
-                raise FileNotFoundError("No MMF training logs found!")
-            model_dir = max(log_dirs, key=os.path.getmtime)
-            model_dir = os.path.join(model_dir, "42") # Assumes seed is 42
-            print(f"✅ Using latest MMF model from: {model_dir}")
-            
-            # Use the detected device string
-            device_str_mmf = str(tensor_args['device']).split(':')[0]  # Extract 'cpu' or 'cuda'
-            
-            # Create environment, robot, and task objects (same as MMD)
-            if environment_name == "EnvConveyor2D":
-                env = EnvConveyor2D(tensor_args=tensor_args)
-            elif environment_name == "EnvHighways2D":
-                env = EnvHighways2D(tensor_args=tensor_args)
-            elif environment_name == "EnvDropRegion2D":
-                env = EnvDropRegion2D(tensor_args=tensor_args)
-            else:
-                env = EnvConveyor2D(tensor_args=tensor_args)  # Default
-            
-            # Create robot (same as MMD)
-            robot = RobotPlanarDisk(tensor_args=tensor_args)
-            
-            # Create task for collision detection (if available)
-            try:
-                from torch_robotics.tasks.tasks import PlanningTask
-                task = PlanningTask(env=env, robot=robot, tensor_args=tensor_args)
-                print("✅ Task class loaded successfully for collision detection")
-            except ImportError as e:
-                # If Task is not available, use a simple collision checker
-                task = None
-                print(f"⚠️  Task class not available, collision detection disabled: {e}")
-            except Exception as e:
-                task = None
-                print(f"⚠️  Task creation failed, collision detection disabled: {e}")
-            
-            if planner_class == "FlowMatchingPlanner":
-                try:
-                    planner = FlowMatchingPlanner(
-                        model_dir=model_dir,
-                        planner_alg='flow_matching',
-                        device=device_str_mmf,
-                        tensor_args=tensor_args,
-                        # Use conservative parameters for inference
-                        use_guidance=True,
-                        n_flow_steps=25,
-                        n_guide_steps=2,
-                        guide_scale=1.0,
-                        start_guide_fraction=0.8,
-                        # DISABLE advanced features for a fair speed comparison
-                        use_adaptive_ode=False,
-                        use_learnable_guidance=False,
-                        use_guidance_scheduling=False,
-                        env=env,
-                        robot=robot,
-                        task=task,
-                        **kwargs
-                    )
-                except Exception as e:
-                    print(f"Failed to initialize FlowMatchingPlanner: {e}")
-                    # Try with minimal parameters that match our training setup
-                    planner = FlowMatchingPlanner(
-                        model_dir=model_dir,
-                        planner_alg='flow_matching',
-                        device=device_str_mmf,
-                        tensor_args=tensor_args,
-                        # Still use guidance parameters matching MMD
-                        use_guidance=True,
-                        n_flow_steps=25,
-                        n_guide_steps=2,
-                        guide_scale=1.0,
-                        start_guide_fraction=0.8,
-                        # DISABLE advanced features for a fair speed comparison
-                        use_adaptive_ode=False,
-                        use_learnable_guidance=False,
-                        use_guidance_scheduling=False,
-                        env=env,                        # ✅ Still pass environment
-                        robot=robot,                    # ✅ Still pass robot
-                        task=task,                      # ✅ Still pass task
-                        **kwargs
-                    )
-                    
-                    # Patch the _load_model method to use only simplified parameters
-                    original_load_model = planner._load_model
-                    def patched_load_model():
-                        # Load training configuration
-                        config_path = os.path.join(planner.model_dir, 'args.yaml')
-                        if os.path.exists(config_path):
-                            import yaml
-                            with open(config_path, 'r') as f:
-                                config = yaml.safe_load(f)
-                            print(f"📋 Loaded training config: {config_path}")
-                        else:
-                            print(f"⚠️  Warning: No config file found at {config_path}, using defaults")
-                            config = {}
-                        
-                        # Create model with simplified parameters only
-                        model = get_model(
-                            model_class='FlowMatchingModel',
-                            checkpoint_path=None,  # Don't load checkpoint yet
-                            tensor_args=planner.tensor_args,
-                            # Only use parameters that exist in our training config
-                            n_flow_steps=config.get('n_flow_steps', 25),
-                            sigma_min=config.get('sigma_min', 1e-4),
-                            loss_type=config.get('loss_type', 'flow_matching'),
-                            # UNet parameters that match training
-                            state_dim=4,  # Fixed for EnvConveyor2D-RobotPlanarDisk
-                            n_support_points=64,  # Fixed for trajectory datasets
-                            unet_input_dim=config.get('unet_input_dim', 32),
-                            dim_mults_option=config.get('unet_dim_mults_option', 1),
-                            # Guidance parameters
-                            use_guidance=planner.use_guidance,
-                            guide_scale=planner.guide_scale,
-                            start_guide_fraction=planner.start_guide_fraction,
-                        )
-                        
-                        # Load the actual checkpoint - find the latest one
-                        def extract_iter_from_filename(filename):
-                            """Extract iteration number from checkpoint filename"""
-                            try:
-                                # Handle format: model_epoch_XXXX_iter_YYYYYY.pth
-                                if 'iter_' in filename:
-                                    iter_part = filename.split('iter_')[1].split('.pth')[0]
-                                    return int(iter_part)
-                                # Handle format: model_current.pth (treat as latest)
-                                elif 'current' in filename:
-                                    return 999999  # High number to prioritize current
-                                else:
-                                    return 0
-                            except:
-                                return 0
-                        
-                        checkpoint_dir = os.path.join(planner.model_dir, 'checkpoints')
-                        if os.path.exists(checkpoint_dir):
-                            checkpoint_files = [f for f in os.listdir(checkpoint_dir) if f.endswith('.pth')]
-                            if checkpoint_files:
-                                # Find the latest checkpoint (prefer EMA if available, otherwise regular model)
-                                ema_files = [f for f in checkpoint_files if f.startswith('ema_model_') and 'state_dict' not in f]
-                                model_files = [f for f in checkpoint_files if f.startswith('model_') and 'state_dict' not in f]
-                                
-                                if ema_files:
-                                    latest_checkpoint = max(ema_files, key=extract_iter_from_filename)
-                                    checkpoint_path = os.path.join(checkpoint_dir, latest_checkpoint)
-                                    print(f"📈 Loading EMA model from: {checkpoint_path}")
-                                elif model_files:
-                                    latest_checkpoint = max(model_files, key=extract_iter_from_filename)
-                                    checkpoint_path = os.path.join(checkpoint_dir, latest_checkpoint)
-                                    print(f"📊 Loading regular model from: {checkpoint_path}")
-                                else:
-                                    raise ValueError(f"No valid model files found in {checkpoint_dir}")
-                                
-                                # Load the checkpoint
-                                checkpoint = torch.load(checkpoint_path, map_location=planner.device)
-                                model.load_state_dict(checkpoint)
-                                model.eval()
-                                print(f"✅ Successfully loaded model from iteration {extract_iter_from_filename(latest_checkpoint)}")
-                                
-                            else:
-                                raise ValueError(f"No checkpoint files found in {checkpoint_dir}")
-                        else:
-                            raise ValueError(f"Checkpoint directory not found: {checkpoint_dir}")
-                        
-                        return model
-                    
-                    planner._load_model = patched_load_model
-                    planner.model = planner._load_model()  # Reload with patched method
-            elif planner_class == "FlowMatchingEnsemble":
-                planner = FlowMatchingEnsemble(
-                    model_dir=model_dir,
-                    planner_alg='flow_matching',
-                    device=device_str_mmf,
-                    tensor_args=tensor_args,
-                    use_guidance=True,  # Enable guidance with proper environment
-                    env=env,           # ✅ Pass environment
-                    robot=robot,       # ✅ Pass robot
-                    task=task,         # ✅ Pass task
-                    **kwargs
-                )
-            else:
-                raise ValueError(f"Unknown MMF planner class: {planner_class}")
-        
+            planner = create_mmf_planner(planner_class, tensor_args, environment_name=environment_name, **kwargs)
         else:
             raise ValueError(f"Unknown planner type: {planner_type}")
         
-        # Plan trajectory
+        # Run planning
         start_time = time.time()
         if planner_type == "MMD":
-            # MMD planners use __call__ method
             result = planner(start_state_pos=start_pos, goal_state_pos=goal_pos)
-            # Extract the best trajectory from the result
-            if result.trajs_final_free is not None and len(result.trajs_final_free) > 0:
-                if result.idx_best_free_traj is not None:
-                    trajectory = result.trajs_final_free[result.idx_best_free_traj]
-                else:
-                    trajectory = result.trajs_final_free[0]  # Use first trajectory if no best found
-            else:
-                # If no collision-free trajectories, use the first trajectory
-                trajectory = result.trajs_final[0] if result.trajs_final is not None else None
         else:
-            # MMF planners use plan method
             result = planner.plan(start_state=start_pos, goal_state=goal_pos)
-            # Extract the best trajectory from the result
-            if result.trajs_final_coll_free is not None and len(result.trajs_final_coll_free) > 0:
-                if result.idx_best_traj is not None:
-                    trajectory = result.trajs_final_coll_free[result.idx_best_traj]
-                else:
-                    trajectory = result.trajs_final_coll_free[0]  # Use first trajectory if no best found
-            else:
-                # If no collision-free trajectories, use the first trajectory
-                trajectory = result.trajs_final[0] if result.trajs_final is not None else None
         
         planning_time = time.time() - start_time
+        trajectory = extract_best_trajectory(planner_type, result)
         
-        # Create result
-        result = create_single_agent_planner_result(
+        # Create standardized result
+        return create_single_agent_planner_result(
             planner_name=f"{planner_type}-{planner_class}",
             trajectory=trajectory,
             planning_time=planning_time,
@@ -491,8 +388,6 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
             environment_name=environment_name,
             tensor_args=tensor_args
         )
-        
-        return result
         
     except Exception as e:
         # Create failure result
@@ -506,8 +401,6 @@ def run_single_planner_trial(planner_type: str, planner_class: str, start_pos: t
         result.goal_state_pos_l = [goal_pos.cpu().numpy().tolist()]
         
         print(f"Error in {planner_type}-{planner_class}: {str(e)}")
-        import traceback
-        traceback.print_exc()
         return result
 
 
@@ -532,6 +425,19 @@ def compare_planners(comparison_config: Dict) -> PlannerComparisonResult:
     print(f"Goal: {goal_pos}")
     print(f"Environment: {environment_name}")
     
+    # Create shared environment once to avoid redundant SDF computation
+    print(f" Creating shared environment...")
+    shared_env = create_environment(environment_name, tensor_args)
+    shared_robot = RobotPlanarDisk(tensor_args=tensor_args)
+    
+    # Create shared task for collision detection
+    shared_task = None
+    try:
+        from torch_robotics.tasks.tasks import PlanningTask
+        shared_task = PlanningTask(env=shared_env, robot=shared_robot, tensor_args=tensor_args)
+    except:
+        pass
+    
     # Run MMD planner
     print(f"Running MMD...")
     mmd_result = run_single_planner_trial(
@@ -541,6 +447,9 @@ def compare_planners(comparison_config: Dict) -> PlannerComparisonResult:
         goal_pos=goal_pos,
         environment_name=environment_name,
         tensor_args=tensor_args,
+        shared_env=shared_env,  # Pass shared environment
+        shared_robot=shared_robot,
+        shared_task=shared_task,
         **comparison_config.get('mmd_params', {})
     )
     
@@ -553,6 +462,9 @@ def compare_planners(comparison_config: Dict) -> PlannerComparisonResult:
         goal_pos=goal_pos,
         environment_name=environment_name,
         tensor_args=tensor_args,
+        shared_env=shared_env,  # Pass shared environment
+        shared_robot=shared_robot,
+        shared_task=shared_task,
         **comparison_config.get('mmf_params', {})
     )
     
@@ -688,7 +600,7 @@ def run_comparison_experiment(num_problems: int = 10,
                         'mmd_planner_class': mmd_class,
                         'mmf_planner_class': mmf_class,
                         'mmd_params': {'n_samples': 64, 'debug': False},
-                        'mmf_params': {'n_samples': 64, 'debug': False}
+                        'mmf_params': {'n_samples': 64, 'debug': False}  # Equal samples for fair comparison
                     }
                     
                     # Run comparison
@@ -758,7 +670,7 @@ def save_summary_results(all_results: List[PlannerComparisonResult], results_dir
 
 
 def create_comparison_visualizations(all_results: List[PlannerComparisonResult], results_dir: str):
-    """Create visualization plots for comparison results"""
+    """Create simplified visualization with performance metrics and training loss curves"""
     
     # Filter successful results
     successful_results = [r for r in all_results if r.mmd_result.success_status and r.mmf_result.success_status]
@@ -767,66 +679,261 @@ def create_comparison_visualizations(all_results: List[PlannerComparisonResult],
         print(f"{RED}No successful results to visualize{RESET}")
         return
     
-    # Create subplots
-    fig, axes = plt.subplots(2, 2, figsize=(15, 12))
+    # Get problem name from the first result for the title
+    problem_name = successful_results[0].problem_id.split('_')[0] if successful_results else "Unknown"
     
-    # Plot 1: Planning Time Comparison
-    ax = axes[0, 0]
-    mmd_times = [r.mmd_result.planning_time for r in successful_results]
-    mmf_times = [r.mmf_result.planning_time for r in successful_results]
+    # Create a figure with 3 subplots: Performance Metrics, MMF Loss, MMD Loss
+    fig, axes = plt.subplots(1, 3, figsize=(24, 8))
+    fig.suptitle(f'{problem_name}: MMF vs MMD Comparison', fontsize=18, fontweight='bold')
     
-    ax.scatter(mmd_times, mmf_times, alpha=0.7)
-    ax.plot([0, max(max(mmd_times), max(mmf_times))], [0, max(max(mmd_times), max(mmf_times))], 'r--', label='Equal')
-    ax.set_xlabel('MMD Planning Time (s)')
-    ax.set_ylabel('MMF Planning Time (s)')
-    ax.set_title('Planning Time Comparison')
-    ax.legend()
-    ax.grid(True)
+    # Plot 1: Average Performance Metrics (Bar Chart)
+    ax = axes[0]
+    metrics = ['Planning Time (s)', 'Path Length', 'Smoothness', 'Data Adherence']
     
-    # Plot 2: Path Length Comparison
-    ax = axes[0, 1]
-    mmd_lengths = [r.mmd_result.path_length_per_agent for r in successful_results]
-    mmf_lengths = [r.mmf_result.path_length_per_agent for r in successful_results]
-    
-    ax.scatter(mmd_lengths, mmf_lengths, alpha=0.7)
-    ax.plot([0, max(max(mmd_lengths), max(mmf_lengths))], [0, max(max(mmd_lengths), max(mmf_lengths))], 'r--', label='Equal')
-    ax.set_xlabel('MMD Path Length')
-    ax.set_ylabel('MMF Path Length')
-    ax.set_title('Path Length Comparison')
-    ax.legend()
-    ax.grid(True)
-    
-    # Plot 3: Smoothness Comparison
-    ax = axes[1, 0]
+    # Calculate average metrics
+    mmd_planning_times = [r.mmd_result.planning_time for r in successful_results]
+    mmf_planning_times = [r.mmf_result.planning_time for r in successful_results]
+    mmd_path_lengths = [r.mmd_result.path_length_per_agent for r in successful_results]
+    mmf_path_lengths = [r.mmf_result.path_length_per_agent for r in successful_results]
     mmd_smoothness = [r.mmd_result.mean_path_acceleration_per_agent for r in successful_results]
     mmf_smoothness = [r.mmf_result.mean_path_acceleration_per_agent for r in successful_results]
+    mmd_data_adherence = [r.mmd_result.data_adherence for r in successful_results]
+    mmf_data_adherence = [r.mmf_result.data_adherence for r in successful_results]
     
-    ax.scatter(mmd_smoothness, mmf_smoothness, alpha=0.7)
-    ax.plot([0, max(max(mmd_smoothness), max(mmf_smoothness))], [0, max(max(mmd_smoothness), max(mmf_smoothness))], 'r--', label='Equal')
-    ax.set_xlabel('MMD Smoothness (Acceleration)')
-    ax.set_ylabel('MMF Smoothness (Acceleration)')
-    ax.set_title('Smoothness Comparison')
-    ax.legend()
-    ax.grid(True)
+    mmd_values = [np.mean(mmd_planning_times), np.mean(mmd_path_lengths), 
+                  np.mean(mmd_smoothness), np.mean(mmd_data_adherence)]
+    mmf_values = [np.mean(mmf_planning_times), np.mean(mmf_path_lengths), 
+                  np.mean(mmf_smoothness), np.mean(mmf_data_adherence)]
     
-    # Plot 4: Winner Distribution
-    ax = axes[1, 1]
-    winner_counts = {}
-    for r in all_results:
-        winner_counts[r.winner] = winner_counts.get(r.winner, 0) + 1
+    x = np.arange(len(metrics))
+    width = 0.35
     
-    winners = list(winner_counts.keys())
-    counts = list(winner_counts.values())
-    colors = ['blue', 'red', 'green', 'orange']
+    bars1 = ax.bar(x - width/2, mmd_values, width, label='MMD', color='blue', alpha=0.8)
+    bars2 = ax.bar(x + width/2, mmf_values, width, label='MMF', color='red', alpha=0.8)
     
-    ax.pie(counts, labels=winners, colors=colors[:len(winners)], autopct='%1.1f%%')
-    ax.set_title('Winner Distribution')
+    ax.set_xlabel('Metrics', fontsize=14)
+    ax.set_ylabel('Values', fontsize=14)
+    ax.set_title('Average Performance Metrics', fontsize=16, fontweight='bold')
+    ax.set_xticks(x)
+    ax.set_xticklabels(metrics, fontsize=12)
+    ax.legend(fontsize=12)
+    ax.grid(True, alpha=0.3)
+    
+    # Add value labels on bars
+    def add_value_labels(bars, values):
+        for bar, value in zip(bars, values):
+            height = bar.get_height()
+            ax.annotate(f'{value:.3f}',
+                       xy=(bar.get_x() + bar.get_width() / 2, height),
+                       xytext=(0, 3),  # 3 points vertical offset
+                       textcoords="offset points",
+                       ha='center', va='bottom', fontsize=11, fontweight='bold')
+    
+    add_value_labels(bars1, mmd_values)
+    add_value_labels(bars2, mmf_values)
+    
+    print("Loading actual training and validation losses from saved files...")
+    
+    # Load MMF training logs from numpy files
+    mmf_train_losses = []
+    mmf_val_losses = []
+    
+    try:
+        # First try mmf_trained_models directory
+        mmf_train_loss_path = None
+        mmf_val_loss_path = None
+        
+        # Check mmf_trained_models for the environment we're testing
+        for env_name in [problem_name, "EnvHighways2D", "EnvConveyor2D", "EnvDropRegion2D"]:  # Check current environment first, then fallbacks
+            mmf_trained_dir = f"mmf_trained_models/{env_name}-RobotPlanarDisk"
+            if os.path.exists(mmf_trained_dir):
+                potential_train_path = os.path.join(mmf_trained_dir, "checkpoints/train_losses.npy")
+                potential_val_path = os.path.join(mmf_trained_dir, "checkpoints/val_losses.npy")
+                if os.path.exists(potential_train_path):
+                    mmf_train_loss_path = potential_train_path
+                    mmf_val_loss_path = potential_val_path
+                    print(f"Found MMF losses in mmf_trained_models: {env_name}")
+                    break
+        
+        # Fallback to logs directory if not found in mmf_trained_models
+        if mmf_train_loss_path is None:
+            mmf_train_loss_path = "logs/42/checkpoints/train_losses.npy"
+            mmf_val_loss_path = "logs/42/checkpoints/val_losses.npy"
+            print("Using MMF losses from logs directory")
+        
+        if os.path.exists(mmf_train_loss_path):
+            mmf_train_losses = np.load(mmf_train_loss_path, allow_pickle=True)
+            print(f"Loaded {len(mmf_train_losses)} MMF training loss points")
+        
+        if os.path.exists(mmf_val_loss_path):
+            mmf_val_losses = np.load(mmf_val_loss_path, allow_pickle=True)
+            print(f"Loaded {len(mmf_val_losses)} MMF validation loss points")
+            
+    except Exception as e:
+        print(f"Could not load MMF losses: {e}")
+    
+    # Load MMD training logs from numpy files
+    mmd_train_losses = []
+    mmd_val_losses = []
+    mmd_train_steps = []
+    mmd_val_steps = []
+    
+    try:
+        # Load MMD losses with allow_pickle=True to fix the loading issue
+        mmd_train_loss_path = "mmd/data_trained_models/EnvConveyor2D-RobotPlanarDisk/checkpoints/train_losses.npy"
+        mmd_val_loss_path = "mmd/data_trained_models/EnvConveyor2D-RobotPlanarDisk/checkpoints/val_losses.npy"
+        
+        if os.path.exists(mmd_train_loss_path):
+            mmd_train_losses_raw = np.load(mmd_train_loss_path, allow_pickle=True)
+            # Extract numeric values and actual timesteps from [step, loss_dict] format
+            if len(mmd_train_losses_raw) > 0:
+                # MMD losses are stored as [step, {'diffusion_loss': value}] pairs
+                mmd_train_losses = []
+                mmd_train_steps = []
+                for item in mmd_train_losses_raw:
+                    if isinstance(item, np.ndarray) and len(item) == 2:
+                        # Format: [step, loss_dict]
+                        step, loss_dict = item
+                        mmd_train_steps.append(int(step))
+                        if isinstance(loss_dict, dict) and 'diffusion_loss' in loss_dict:
+                            mmd_train_losses.append(loss_dict['diffusion_loss'])
+                        elif isinstance(loss_dict, dict):
+                            # Fallback to first value if diffusion_loss key not found
+                            mmd_train_losses.append(list(loss_dict.values())[0])
+                        else:
+                            mmd_train_losses.append(float(loss_dict))
+                    else:
+                        # Fallback for other formats
+                        mmd_train_losses.append(float(item))
+                        mmd_train_steps.append(len(mmd_train_steps) * 20000)  # Assume 20K step intervals
+            print(f"Loaded {len(mmd_train_losses)} MMD training loss points (steps 0 to {mmd_train_steps[-1] if mmd_train_steps else 'N/A'})")
+        
+        if os.path.exists(mmd_val_loss_path):
+            mmd_val_losses_raw = np.load(mmd_val_loss_path, allow_pickle=True)
+            # Extract numeric values and actual timesteps from [step, loss_dict] format
+            if len(mmd_val_losses_raw) > 0:
+                # MMD losses are stored as [step, {'diffusion_loss': value}] pairs
+                mmd_val_losses = []
+                mmd_val_steps = []
+                for item in mmd_val_losses_raw:
+                    if isinstance(item, np.ndarray) and len(item) == 2:
+                        # Format: [step, loss_dict]
+                        step, loss_dict = item
+                        mmd_val_steps.append(int(step))
+                        if isinstance(loss_dict, dict) and 'diffusion_loss' in loss_dict:
+                            mmd_val_losses.append(loss_dict['diffusion_loss'])
+                        elif isinstance(loss_dict, dict):
+                            # Fallback to first value if diffusion_loss key not found
+                            mmd_val_losses.append(list(loss_dict.values())[0])
+                        else:
+                            mmd_val_losses.append(float(loss_dict))
+                    else:
+                        # Fallback for other formats
+                        mmd_val_losses.append(float(item))
+                        mmd_val_steps.append(len(mmd_val_steps) * 20000)  # Assume 20K step intervals
+            print(f"Loaded {len(mmd_val_losses)} MMD validation loss points (steps 0 to {mmd_val_steps[-1] if mmd_val_steps else 'N/A'})")
+            
+    except Exception as e:
+        print(f"Could not load MMD losses: {e}")
+    
+    # Plot 2: MMF Training & Validation Loss Curves
+    ax_mmf = axes[1]
+    
+    # MMF Training Loss
+    if len(mmf_train_losses) > 0:
+        mmf_train_steps = list(range(len(mmf_train_losses)))
+        ax_mmf.plot(mmf_train_steps, mmf_train_losses, '-', color='darkred', label='MMF Train Loss', alpha=0.8, linewidth=2)
+        print(f"Plotted MMF training loss: {len(mmf_train_losses)} points")
+    
+    # MMF Validation Loss
+    if len(mmf_val_losses) > 0:
+        # Validation losses are logged less frequently, so we need to map them to the correct steps
+        # Assuming validation is done every N training steps
+        if len(mmf_train_losses) > 0:
+            val_frequency = len(mmf_train_losses) // len(mmf_val_losses) if len(mmf_val_losses) > 0 else 1
+            mmf_val_steps = [i * val_frequency for i in range(len(mmf_val_losses))]
+        else:
+            mmf_val_steps = list(range(len(mmf_val_losses)))
+        ax_mmf.plot(mmf_val_steps, mmf_val_losses, '--', color='lightcoral', label='MMF Val Loss', alpha=0.8, linewidth=2)
+        print(f"Plotted MMF validation loss: {len(mmf_val_losses)} points")
+    
+    ax_mmf.set_xlabel('Training Steps', fontsize=14)
+    ax_mmf.set_ylabel('Loss', fontsize=14)
+    ax_mmf.set_title('MMF Training & Validation Loss', fontsize=16, fontweight='bold')
+    ax_mmf.legend(fontsize=12)
+    ax_mmf.grid(True, alpha=0.3)
+    ax_mmf.set_yscale('log')
+    
+    # Add annotation for MMF final losses
+    if len(mmf_train_losses) > 0:
+        mmf_final_train_loss = np.mean(mmf_train_losses[-1000:]) if len(mmf_train_losses) > 1000 else mmf_train_losses[-1]
+        mmf_final_val_loss = np.mean(mmf_val_losses[-100:]) if len(mmf_val_losses) > 100 else mmf_val_losses[-1] if len(mmf_val_losses) > 0 else mmf_final_train_loss
+        
+        ax_mmf.annotate(f'Final:\nTrain: {mmf_final_train_loss:.4f}\nVal: {mmf_final_val_loss:.4f}', 
+                        xy=(len(mmf_train_losses)*0.75, mmf_train_losses[int(len(mmf_train_losses)*0.75)]), 
+                        xytext=(len(mmf_train_losses)*0.85, mmf_final_train_loss*3),
+                        arrowprops=dict(arrowstyle='->', color='darkred', alpha=0.7),
+                        fontsize=10, color='darkred', fontweight='bold',
+                        bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.8))
+    
+    # Add info text for MMF
+    mmf_info_text = f'MMF: {len(mmf_train_losses):,} train steps\n' if len(mmf_train_losses) > 0 else 'MMF: No data\n'
+    mmf_info_text += 'Target: 500K steps'
+    ax_mmf.text(0.02, 0.98, mmf_info_text, 
+                transform=ax_mmf.transAxes, verticalalignment='top', fontsize=11,
+                bbox=dict(boxstyle='round', facecolor='lightcoral', alpha=0.7))
+    
+    # Plot 3: MMD Training & Validation Loss Curves
+    ax_mmd = axes[2]
+    
+    # MMD Training Loss - use actual timesteps
+    if len(mmd_train_losses) > 0 and len(mmd_train_steps) > 0:
+        ax_mmd.plot(mmd_train_steps, mmd_train_losses, '-', color='darkblue', label='MMD Train Loss', alpha=0.8, linewidth=2)
+        print(f"Plotted MMD training loss: {len(mmd_train_losses)} points (steps 0 to {mmd_train_steps[-1]})")
+    
+    # MMD Validation Loss - use actual timesteps
+    if len(mmd_val_losses) > 0 and len(mmd_val_steps) > 0:
+        ax_mmd.plot(mmd_val_steps, mmd_val_losses, '--', color='lightblue', label='MMD Val Loss', alpha=0.8, linewidth=2)
+        print(f"Plotted MMD validation loss: {len(mmd_val_losses)} points (steps 0 to {mmd_val_steps[-1]})")
+    
+    ax_mmd.set_xlabel('Training Steps', fontsize=14)
+    ax_mmd.set_ylabel('Loss', fontsize=14)
+    ax_mmd.set_title('MMD Training & Validation Loss', fontsize=16, fontweight='bold')
+    ax_mmd.legend(fontsize=12)
+    ax_mmd.grid(True, alpha=0.3)
+    ax_mmd.set_yscale('log')
+    
+    # Set x-axis to show up to 500K steps for consistency
+    ax_mmd.set_xlim(0, 500000)
+    ax_mmf.set_xlim(0, 500000)
+    
+    # Add annotation for MMD final losses
+    if len(mmd_train_losses) > 0:
+        mmd_final_train_loss = np.mean(mmd_train_losses[-3:]) if len(mmd_train_losses) > 3 else mmd_train_losses[-1]
+        mmd_final_val_loss = np.mean(mmd_val_losses[-3:]) if len(mmd_val_losses) > 3 else mmd_val_losses[-1] if len(mmd_val_losses) > 0 else mmd_final_train_loss
+        
+        # Position annotation based on actual steps
+        final_step = mmd_train_steps[-1] if len(mmd_train_steps) > 0 else 460000
+        ax_mmd.annotate(f'Final:\nTrain: {mmd_final_train_loss:.4f}\nVal: {mmd_final_val_loss:.4f}', 
+                        xy=(final_step*0.8, mmd_final_train_loss), 
+                        xytext=(final_step*0.9, mmd_final_train_loss*3),
+                        arrowprops=dict(arrowstyle='->', color='darkblue', alpha=0.7),
+                        fontsize=10, color='darkblue', fontweight='bold',
+                        bbox=dict(boxstyle='round,pad=0.3', facecolor='white', alpha=0.8))
+    
+    # Add info text for MMD
+    final_step_info = mmd_train_steps[-1] if len(mmd_train_steps) > 0 else 460000
+    mmd_info_text = f'MMD: {len(mmd_train_losses)} checkpoints\n' if len(mmd_train_losses) > 0 else 'MMD: No data\n'
+    mmd_info_text += f'Steps: 0 to {final_step_info:,}\nTarget: 500K steps'
+    ax_mmd.text(0.02, 0.98, mmd_info_text, 
+                transform=ax_mmd.transAxes, verticalalignment='top', fontsize=11,
+                bbox=dict(boxstyle='round', facecolor='lightblue', alpha=0.7))
     
     plt.tight_layout()
-    plt.savefig(os.path.join(results_dir, 'comparison_plots.png'), dpi=300, bbox_inches='tight')
+    plt.savefig(os.path.join(results_dir, 'simplified_comparison.png'), dpi=300, bbox_inches='tight')
     plt.close()
     
-    print(f"{GREEN}Visualization plots saved{RESET}")
+    print(f"{GREEN}Simplified comprehensive visualization saved with problem name: {problem_name}{RESET}")
 
 
 if __name__ == "__main__":
@@ -848,34 +955,91 @@ if __name__ == "__main__":
     # Check if models exist
     mmd_trained_models_dir = os.path.join(os.path.dirname(__file__), '..', '..', '..', 'mmd', 'data_trained_models')
     
-    # Find the latest MMF checkpoint dynamically
-    mmf_checkpoint_dir = "logs/enhanced_flow_matching_20250720_225252/42/checkpoints"
+    # Check MMF trained models first, then fallback to logs
     mmf_model_path = None
-    if os.path.exists(mmf_checkpoint_dir):
-        checkpoint_files = [f for f in os.listdir(mmf_checkpoint_dir) if f.endswith('.pth')]
-        if checkpoint_files:
-            # Find the latest checkpoint (prefer EMA, otherwise regular model)
-            def extract_iter_from_filename(filename):
-                try:
-                    if 'iter_' in filename:
-                        iter_part = filename.split('iter_')[1].split('.pth')[0]
-                        return int(iter_part)
-                    elif 'current' in filename:
-                        return 999999
-                    else:
-                        return 0
-                except:
-                    return 0
+    
+    # First check mmf_trained_models directory
+    for env in environments:
+        mmf_trained_models_dir = f"mmf_trained_models/{env}-RobotPlanarDisk"
+        if os.path.exists(mmf_trained_models_dir):
+            mmf_checkpoint_dir = os.path.join(mmf_trained_models_dir, "checkpoints")
+            if os.path.exists(mmf_checkpoint_dir):
+                checkpoint_files = [f for f in os.listdir(mmf_checkpoint_dir) if f.endswith('.pth')]
+                if checkpoint_files:
+                    # Find the latest checkpoint (prefer EMA, otherwise regular model)
+                    def extract_iter_from_filename(filename):
+                        try:
+                            if 'iter_' in filename:
+                                iter_part = filename.split('iter_')[1].split('.pth')[0]
+                                return int(iter_part)
+                            elif 'current' in filename:
+                                return 999999
+                            else:
+                                return 0
+                        except:
+                            return 0
+                    
+                    ema_files = [f for f in checkpoint_files if f.startswith('ema_model_') and 'state_dict' not in f]
+                    model_files = [f for f in checkpoint_files if f.startswith('model_') and 'state_dict' not in f]
+                    
+                    if ema_files:
+                        latest_checkpoint = max(ema_files, key=extract_iter_from_filename)
+                        mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
+                        print(f"Found MMF model in mmf_trained_models: {mmf_model_path}")
+                        break
+                    elif model_files:
+                        latest_checkpoint = max(model_files, key=extract_iter_from_filename)
+                        mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
+                        print(f"Found MMF model in mmf_trained_models: {mmf_model_path}")
+                        break
+    
+    # If not found in mmf_trained_models, check logs directory
+    if mmf_model_path is None:
+        # Find the latest MMF checkpoint dynamically
+        log_dirs = glob.glob("logs/enhanced_flow_matching_*")
+        if not log_dirs:
+            # Check for direct numbered directories (new format)
+            log_dirs = glob.glob("logs/[0-9]*")
+        
+        mmf_checkpoint_dir = None
+        
+        if log_dirs:
+            # Find the latest training directory
+            latest_log_dir = max(log_dirs, key=os.path.getmtime)
             
-            ema_files = [f for f in checkpoint_files if f.startswith('ema_model_') and 'state_dict' not in f]
-            model_files = [f for f in checkpoint_files if f.startswith('model_') and 'state_dict' not in f]
+            # Handle both old and new directory structures
+            if os.path.basename(latest_log_dir).startswith('enhanced_flow_matching'):
+                # Old format: logs/enhanced_flow_matching_*/42/checkpoints
+                mmf_checkpoint_dir = os.path.join(latest_log_dir, "42", "checkpoints")
+            else:
+                # New format: logs/42/checkpoints
+                mmf_checkpoint_dir = os.path.join(latest_log_dir, "checkpoints")
             
-            if ema_files:
-                latest_checkpoint = max(ema_files, key=extract_iter_from_filename)
-                mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
-            elif model_files:
-                latest_checkpoint = max(model_files, key=extract_iter_from_filename)
-                mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
+            if os.path.exists(mmf_checkpoint_dir):
+                checkpoint_files = [f for f in os.listdir(mmf_checkpoint_dir) if f.endswith('.pth')]
+                if checkpoint_files:
+                    # Find the latest checkpoint (prefer EMA, otherwise regular model)
+                    def extract_iter_from_filename(filename):
+                        try:
+                            if 'iter_' in filename:
+                                iter_part = filename.split('iter_')[1].split('.pth')[0]
+                                return int(iter_part)
+                            elif 'current' in filename:
+                                return 999999
+                            else:
+                                return 0
+                        except:
+                            return 0
+                    
+                    ema_files = [f for f in checkpoint_files if f.startswith('ema_model_') and 'state_dict' not in f]
+                    model_files = [f for f in checkpoint_files if f.startswith('model_') and 'state_dict' not in f]
+                    
+                    if ema_files:
+                        latest_checkpoint = max(ema_files, key=extract_iter_from_filename)
+                        mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
+                    elif model_files:
+                        latest_checkpoint = max(model_files, key=extract_iter_from_filename)
+                        mmf_model_path = os.path.join(mmf_checkpoint_dir, latest_checkpoint)
     
     print(f"\nChecking for trained models...")
     print(f"MMD models directory: {mmd_trained_models_dir}")

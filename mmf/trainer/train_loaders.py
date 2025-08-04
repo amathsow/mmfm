@@ -138,10 +138,10 @@ def get_dataset(dataset_class=None,
     if dataset_class == 'TrajectoryDataset':
         print('\n---------------Loading data')
         
-        # Construct full dataset path like MMD does
+        # Construct full dataset path - FIXED to use mmf/data_trajectories
         import git
         repo = git.Repo('.', search_parent_directories=True)
-        dataset_base_dir = os.path.join(repo.working_dir, 'data_trajectories')
+        dataset_base_dir = os.path.join(repo.working_dir, 'mmf', 'data_trajectories')  # FIXED: added 'mmf'
         full_data_dir = os.path.join(dataset_base_dir, dataset_subdir)
         
         # MMF's TrajectoryDataset uses 'data_dir' instead of 'dataset_subdir'

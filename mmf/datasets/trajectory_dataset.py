@@ -1,5 +1,5 @@
 """
-Trajectory Dataset for loading trajectory data from pickle files
+Trajectory Dataset 
 """
 import torch
 import pickle
@@ -10,7 +10,7 @@ import os
 
 
 class TrajectoryDataset(Dataset):
-    """Dataset for loading trajectory data from pickle files"""
+    """Dataset for loading trajectory data - FIXED to match MMD's approach"""
     
     def __init__(self, data_dir, include_velocity=True, tensor_args=None):
         self.data_dir = data_dir
@@ -18,84 +18,79 @@ class TrajectoryDataset(Dataset):
         # Always create tensors on CPU in dataset, let training loop handle device placement
         self.tensor_args = {'device': 'cpu', 'dtype': torch.float32}
         
-        # Load all pickle files
+        # Load all trajectories from pickle files (MMF format)
+        self.trajectories = []
         self.data_files = glob.glob(f"{data_dir}/*/results_data_dict.pickle")
-        self.data_cache = {}
         
-        # Load a sample to determine dimensions
-        if len(self.data_files) > 0:
-            sample_data = self._load_pickle_file(self.data_files[0])
-            self._determine_dimensions(sample_data)
-        else:
-            raise ValueError(f"No pickle files found in {data_dir}")
-    
-    def _load_pickle_file(self, file_path):
-        """Load a pickle file and return the data"""
-        with open(file_path, 'rb') as f:
-            data = pickle.load(f)
-        return data
-    
-    def _determine_dimensions(self, sample_data):
-        """Determine dimensions from sample data"""
-        # Extract trajectory data - assume it's in 'trajectory' key
-        if 'trajectory' in sample_data:
-            traj = sample_data['trajectory']
-            if isinstance(traj, np.ndarray):
-                self.n_support_points = traj.shape[0]
-                self.state_dim = traj.shape[1]
-            else:
-                # Handle other data formats
-                self.n_support_points = 64
-                self.state_dim = 4  # [x, y, vx, vy]
-        else:
-            # Default values
-            self.n_support_points = 64
-            self.state_dim = 4
+        print(f"Loading trajectory data from {len(self.data_files)} files...")
+        
+        for file_path in self.data_files:
+            try:
+                with open(file_path, 'rb') as f:
+                    data = pickle.load(f)
+                
+                # Extract free trajectories from MMF format
+                if 'trajs_iters_free' in data:
+                    trajs_free = data['trajs_iters_free']  # Shape: [1, N, 64, 4]
+                    
+                    # Remove the extra dimension to match MMD format
+                    if len(trajs_free.shape) == 4 and trajs_free.shape[0] == 1:
+                        trajs_free = trajs_free[0]  # Now shape: [N, 64, 4]
+                    
+                    # Convert to CPU tensor
+                    if isinstance(trajs_free, torch.Tensor):
+                        trajs_free = trajs_free.cpu()
+                    else:
+                        trajs_free = torch.tensor(trajs_free, dtype=torch.float32)
+                    
+                    # Add all trajectories from this file
+                    for i in range(trajs_free.shape[0]):
+                        self.trajectories.append(trajs_free[i])  # Shape: [64, 4]
+                        
+            except Exception as e:
+                print(f"Warning: Could not load {file_path}: {e}")
+                continue
+        
+        if len(self.trajectories) == 0:
+            raise ValueError(f"No valid trajectory data found in {data_dir}")
+        
+        # Stack all trajectories
+        self.trajectories = torch.stack(self.trajectories)  # Shape: [total_trajs, 64, 4]
+        
+        # Set dimensions to match MMD
+        self.n_trajs = self.trajectories.shape[0]
+        self.n_support_points = self.trajectories.shape[1]  # 64
+        self.state_dim = self.trajectories.shape[2]  # 4
+        self.trajectory_dim = (self.n_support_points, self.state_dim)
+        
+        print(f"Loaded {self.n_trajs} trajectories with shape {self.trajectory_dim}")
     
     def __len__(self):
-        return len(self.data_files)
+        return self.n_trajs
     
     def __getitem__(self, idx):
-        """Get a trajectory sample"""
-        file_path = self.data_files[idx]
+        """Get a trajectory sample - FIXED to match MMD format"""
+        trajectory = self.trajectories[idx]  # Shape: [64, 4]
         
-        # Load from cache or file
-        if file_path not in self.data_cache:
-            data = self._load_pickle_file(file_path)
-            self.data_cache[file_path] = data
-        else:
-            data = self.data_cache[file_path]
+        # Extract start and goal states (matching MMD's approach)
+        start_state = trajectory[0]   # First timestep
+        goal_state = trajectory[-1]   # Last timestep
         
-        # Process the data
-        trajectory = self._process_trajectory(data)
+        # If not including velocity, use only position
+        if not self.include_velocity:
+            trajectory = trajectory[:, :2]  # Only [x, y]
+            start_state = start_state[:2]
+            goal_state = goal_state[:2]
         
-        # Create sample dict
-        sample = {
-            'trajectory': trajectory,
-            'start_state': trajectory[0],
-            'goal_state': trajectory[-1],
+        # Create hard conditions (matching MMD's format)
+        hard_conds = {
+            0: start_state,
+            self.n_support_points - 1: goal_state
         }
         
-        # Convert to tensors
-        for key, value in sample.items():
-            if isinstance(value, np.ndarray):
-                sample[key] = torch.tensor(value, **self.tensor_args)
-        
-        return sample
-    
-    def _process_trajectory(self, data):
-        """Process trajectory from raw data"""
-        if 'trajectory' in data:
-            traj = data['trajectory']
-            if isinstance(traj, np.ndarray):
-                return traj.astype(np.float32)
-        
-        # If no trajectory key, try to construct from other data
-        # This is a fallback - you might need to adjust based on your data format
-        if 'path' in data:
-            path = data['path']
-            if isinstance(path, np.ndarray):
-                return path.astype(np.float32)
-        
-        # Default trajectory (should not happen with real data)
-        return np.random.randn(self.n_support_points, self.state_dim).astype(np.float32) 
+        # Return in MMD-compatible format
+        return {
+            'traj_normalized': trajectory,  # This will be normalized by the trainer
+            'task_normalized': torch.cat([start_state[:2], goal_state[:2]], dim=-1),  # [start_pos, goal_pos]
+            'hard_conds': hard_conds
+        } 

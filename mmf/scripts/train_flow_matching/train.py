@@ -25,7 +25,7 @@ from mmf.trainer.trainer import get_num_epochs
 from torch_robotics.torch_utils.seed import fix_random_seed
 from torch_robotics.torch_utils.torch_utils import get_torch_device
 
-# Add MMD to path to import TemporalUnet (matching MMD's approach)
+# Add MMD to path to import TemporalUnet 
 mmd_path = os.path.join(project_root, 'mmd')
 if mmd_path not in sys.path:
     sys.path.append(mmd_path)
@@ -44,86 +44,57 @@ os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
 def experiment(
     ########################################################################
     # Dataset 
-    dataset_subdir: str = 'EnvConveyor2D-RobotPlanarDisk',
-    # dataset_subdir: str = 'EnvSpheres3D-RobotPanda',
+    dataset_subdir: str = 'EnvDropRegion2D-RobotPlanarDisk',
     include_velocity: bool = True,
 
     ########################################################################
-    # Enhanced Flow Matching Model
+    # Improved Flow Matching Model
     model_class: str = 'FlowMatchingModel',
-    n_flow_steps: int = 25,  # 25 denoising steps
-    sigma_min: float = 0.001,  # 🔧 CRITICAL FIX: Much smaller for better flow matching (was 0.01)
-    # This is the key hyperparameter - flow matching works best with very small noise scales
-    
-    ########################################################################
-    # NEW: Enhanced Flow Matching Parameters
-    interpolation_scheme: str = 'linear',  # 'linear', 'trigonometric', 'polynomial'
-    max_grad_norm: float = None,  # Gradient clipping for stability (set to 1.0 if needed)
-    use_corrected_loss: bool = True,  # Use the enhanced corrected loss implementation
-    enable_additional_metrics: bool = False,  # Enable detailed training metrics
-    
+    n_flow_steps: int = 25,
+    sigma_min: float = 0.0001,      
     # UNet architecture parameters 
     unet_input_dim: int = 32,
-    unet_dim_mults_option: int = 1,  # Use option 1 for complex architecture: (1, 2, 4, 8) 
+    unet_dim_mults_option: int = 0,   # Simple architecture (1,2,4)
 
-    ########################################################################
-    # NEW: Advanced ODE Integration Parameters
-    use_adaptive_ode: bool = True,
-    ode_solver_method: str = 'dopri5',  # 'dopri5', 'rk4', 'euler', 'adaptive_heun'
-    ode_rtol: float = 1e-5,
-    ode_atol: float = 1e-7,
-    ode_max_steps: int = 1000,
-    ode_use_adjoint: bool = False,
-    ode_fallback_method: str = 'adaptive_heun',
-
-    ########################################################################
-    # NEW: Learnable Guidance Parameters (SIMPLIFIED for better core performance)
-    use_learnable_guidance: bool = False,  # 🔧 DISABLE initially - focus on core flow matching
-    guidance_time_embed_dim: int = 32,
-    guidance_hidden_dim: int = 64,
-    guidance_min_scale: float = 0.0,
-    guidance_max_scale: float = 2.0,  # 🔧 REDUCED from 5.0
-    guidance_use_attention: bool = False,
-    guidance_use_temporal_smoothing: bool = False,  # 🔧 SIMPLIFIED
-    guidance_smoothing_alpha: float = 0.9,
-    guidance_adaptive_clipping: bool = True,
-
-    ########################################################################
-    # NEW: Guidance Scheduling Parameters (SIMPLIFIED)
-    use_guidance_scheduling: bool = False,  # 🔧 DISABLE initially
-    guidance_schedule_type: str = 'fixed',  # 🔧 SIMPLIFIED from 'adaptive'
-    guidance_start_fraction: float = 0.8,  # 🔧 MATCH MMD exactly
-    guidance_end_fraction: float = 1.0,
-    guidance_intensity_curve: str = 'constant',  # 🔧 SIMPLIFIED from 'increasing'
-    guidance_context_sensitivity: float = 1.0,
+    # New parameters for improved model
+    smoothness_weight: float = 0.01,
+    guide_scale: float = 2.0,
+    start_guide_fraction: float = 0.5,
+    use_velocity_conditioning: bool = True,
 
     ########################################################################
     # Loss
     loss_class: str = 'FlowMatchingLoss',
-    loss_type: str = 'flow_matching',  # 'flow_matching', 'flow_matching_weighted', 'flow_matching_l1', 'flow_matching_huber'
+    loss_type: str = 'flow_matching',
 
     # Training parameters 
-    batch_size: int = 128,        # FIXED: Match MMD's batch size (was 64)
-    lr: float = 3e-4,            # FIXED: Match MMD's learning rate (was 1e-4)
-    num_train_steps: int = 500000, # FIXED: Match MMD's training steps (was 100000)
+    batch_size: int = 64,         
+    lr: float = 3e-4,              
+    num_train_steps: int = 500000,  
+    
+    # RECTIFIED FLOW:
+    use_corrected_loss: bool = True, 
 
-    # EMA parameters - matching MMD exactly
-    use_ema: bool = True,  # Start with False for initial testing
-    ema_decay: float = 0.995,
-    step_start_ema: int = 1000,
-    update_ema_every: int = 10,
+    # EMA parameters for stability
+    use_ema: bool = True,
+    ema_decay: float = 0.995,     
+    step_start_ema: int = 1000,   
+    update_ema_every: int = 10,   
 
     use_amp: bool = False,
 
-    # Summary parameters 
-    steps_til_summary: int = 20000,
+    # DISABLED: Learning rate scheduler 
+    use_scheduler: bool = False,   
+    scheduler_type: str = 'cosine',
+
+    # monitoring 
+    steps_til_summary: int = 1000,    
     summary_class: str = 'SummaryTrajectoryGeneration',
 
-    steps_til_ckpt: int = 20000,
+    steps_til_ckpt: int = 5000,      
 
     ########################################################################
     device: str = 'cuda',
-
     debug: bool = False,  
 
     ########################################################################
@@ -133,9 +104,9 @@ def experiment(
 
     ########################################################################
     # WandB
-    wandb_mode: str = 'disabled',  # "online", "offline" or "disabled"
-    wandb_entity: str = None,  # Use None to use default personal workspace
-    wandb_project: str = 'mmd',  # 🔧 Use existing project as requested
+    wandb_mode: str = 'online',
+    wandb_entity: str = None,
+    wandb_project: str = 'mmd',
     **kwargs
 ):
     
@@ -165,48 +136,14 @@ def experiment(
     if not UNET_AVAILABLE:
         raise ImportError("TemporalUnet not available. Please ensure MMD is properly installed.")
     
-    # Enhanced Flow matching configuration
+    # Simplified Flow matching configuration
     flow_matching_configs = dict(
         n_flow_steps=n_flow_steps,
         sigma_min=sigma_min,
         loss_type=loss_type,
-        # NEW: Enhanced Flow Matching parameters
-        interpolation_scheme=interpolation_scheme,
-        max_grad_norm=max_grad_norm,
-        # Advanced ODE integration
-        use_adaptive_ode=use_adaptive_ode,
-        ode_solver_config={
-            'method': ode_solver_method,
-            'rtol': ode_rtol,
-            'atol': ode_atol,
-            'max_steps': ode_max_steps,
-            'use_adjoint': ode_use_adjoint,
-            'fallback_method': ode_fallback_method,
-        },
-        # Learnable guidance
-        use_learnable_guidance=use_learnable_guidance,
-        learnable_guidance_config={
-            'time_embed_dim': guidance_time_embed_dim,
-            'hidden_dim': guidance_hidden_dim,
-            'min_scale': guidance_min_scale,
-            'max_scale': guidance_max_scale,
-            'use_attention': guidance_use_attention,
-            'use_temporal_smoothing': guidance_use_temporal_smoothing,
-            'smoothing_alpha': guidance_smoothing_alpha,
-            'adaptive_clipping': guidance_adaptive_clipping,
-        },
-        # Guidance scheduling
-        use_guidance_scheduling=use_guidance_scheduling,
-        guidance_schedule_config={
-            'schedule_type': guidance_schedule_type,
-            'start_fraction': guidance_start_fraction,
-            'end_fraction': guidance_end_fraction,
-            'intensity_curve': guidance_intensity_curve,
-            'context_sensitivity': guidance_context_sensitivity,
-        },
     )
 
-    # UNet configuration (matching MMD's structure)
+    # UNet configuration 
     unet_configs = dict(
         state_dim=state_dim,
         n_support_points=n_support_points,
@@ -224,60 +161,28 @@ def experiment(
         **flow_matching_configs,
         **unet_configs,
     )
-
-    # Configure enhanced features
-    if hasattr(model, 'enable_additional_metrics'):
-        model.enable_additional_metrics(enable_additional_metrics)
-        if enable_additional_metrics:
-            print(f"✅ Additional training metrics enabled")
     
     # Loss
     loss_fn = val_loss_fn = get_loss(
         loss_class=loss_class
     )
 
-    # Store corrected loss preference for the loss function (after creation)
-    if hasattr(loss_fn, 'use_corrected_loss'):
-        loss_fn.use_corrected_loss = use_corrected_loss
-
     # Summary
     summary_fn = get_summary(
         summary_class=summary_class,
     )
 
-    # Print enhanced configuration
-    print(f"  Enhanced Flow Matching Training Configuration:")
+    # Print simplified configuration
+    print(f"  Flow Matching Training Configuration:")
     print(f"  Dataset: {dataset_subdir}")
     print(f"  Flow steps: {n_flow_steps}")
     print(f"  Sigma min: {sigma_min}")
-    print(f"  Interpolation scheme: {interpolation_scheme}")
-    print(f"  Max grad norm: {max_grad_norm}")
-    print(f"  Use corrected loss: {use_corrected_loss}")
-    print(f"  Additional metrics: {enable_additional_metrics}")
-    print(f"  Adaptive ODE: {use_adaptive_ode}")
-    if use_adaptive_ode:
-        print(f"    Method: {ode_solver_method}")
-        print(f"    Tolerances: rtol={ode_rtol}, atol={ode_atol}")
-        print(f"    Fallback: {ode_fallback_method}")
-    print(f"  Learnable Guidance: {use_learnable_guidance}")
-    if use_learnable_guidance:
-        print(f"    Time embed dim: {guidance_time_embed_dim}")
-        print(f"    Hidden dim: {guidance_hidden_dim}")
-        print(f"    Scale range: [{guidance_min_scale}, {guidance_max_scale}]")
-        print(f"    Attention: {guidance_use_attention}")
-        print(f"    Temporal smoothing: {guidance_use_temporal_smoothing}")
-        print(f"    Adaptive clipping: {guidance_adaptive_clipping}")
-    print(f"  Guidance Scheduling: {use_guidance_scheduling}")
-    if use_guidance_scheduling:
-        print(f"    Schedule type: {guidance_schedule_type}")
-        print(f"    Active fraction: [{guidance_start_fraction}, {guidance_end_fraction}]")
-        print(f"    Intensity curve: {guidance_intensity_curve}")
     print(f"  Training steps: {num_train_steps}")
     print(f"  Batch size: {batch_size}")
     print(f"  Learning rate: {lr}")
     print(f"  EMA: {use_ema}")
 
-    # Train with enhanced configuration
+    # Train with simplified configuration
     trainer.train(
         model=model,
         train_dataloader=train_dataloader,
@@ -292,8 +197,10 @@ def experiment(
         val_loss_fn=val_loss_fn,
         steps_til_summary=steps_til_summary,
         steps_til_checkpoint=steps_til_ckpt,
+        # training stability parameters
         clip_grad=True,
-        # EMA parameters (matching MMD)
+        clip_grad_max_norm=0.1,  
+        # EMA parameters 
         use_ema=use_ema,
         ema_decay=ema_decay,
         step_start_ema=step_start_ema,
@@ -305,7 +212,7 @@ def experiment(
         wandb_mode=wandb_mode,
         wandb_entity=wandb_entity,
         wandb_project=wandb_project,
-        max_steps=num_train_steps,
+        max_steps=num_train_steps
     )
 
 

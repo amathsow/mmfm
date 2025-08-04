@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Flow Matching Model Inference Script
-Similar to MMD inference but adapted for flow matching
+
 """
 import os
 import sys
