@@ -39,9 +39,10 @@ WEIGHT_DECAY=1e-5
 
 echo "  Starting Training with Flow Matching Model..."
 echo "  Dataset: $DATASET_SUBDIR"
+echo "  Loss Type: Optimal Transport Flow Matching "
 echo "  UNet Input Dim: $UNET_INPUT_DIM"
 echo "  UNet Architecture: Simple (1,2,4)"
-echo "  Flow Steps: 25"
+echo "  Flow Steps: 25 (standard)"
 echo "  Batch Size: $BATCH_SIZE"
 echo "  Learning Rate: $LR"
 echo "  Training Steps: $NUM_TRAIN_STEPS"
@@ -64,11 +65,11 @@ export PYTHONPATH="${PYTHONPATH}:$(pwd)"
 export HDF5_USE_FILE_LOCKING=FALSE
 
 # Set dataset
-DATASET_SUBDIR="EnvDropRegion2D-RobotPlanarDisk"
+DATASET_SUBDIR="EnvEmptyNoWait2D-RobotPlanarDisk"
 
-echo "Training Flow Matching model on $DATASET_SUBDIR dataset..."
+echo "Training Optimal Transport Flow Matching model on $DATASET_SUBDIR dataset..."
 
-# Run training with FIXED model and parameters
+# Run training with Optimal Transport Flow Matching
 python mmf/scripts/train_flow_matching/train.py \
     --dataset_subdir "$DATASET_SUBDIR" \
     --include_velocity=true \
@@ -78,7 +79,7 @@ python mmf/scripts/train_flow_matching/train.py \
     --unet_input_dim=$UNET_INPUT_DIM \
     --unet_dim_mults_option=$UNET_DIM_MULTS_OPTION \
     --loss_class="FlowMatchingLoss" \
-    --loss_type="flow_matching" \
+    --loss_type="optimal_transport" \
     --batch_size=$BATCH_SIZE \
     --lr=$LR \
     --num_train_steps=$NUM_TRAIN_STEPS \

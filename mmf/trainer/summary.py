@@ -50,7 +50,7 @@ class SummaryTrajectoryGeneration:
             print(f"Warning: Could not generate sample trajectories: {e}")
         
         # Print progress
-        print(f"📊 Step {step}: Loss = {loss_dict.get('flow_matching_loss', 0.0):.6f}")
+        print(f"Step {step}: Loss = {loss_dict.get('flow_matching_loss', 0.0):.6f}")
 
 
 def _generate_sample_trajectories(model, val_dataloader, summary_dir, step):

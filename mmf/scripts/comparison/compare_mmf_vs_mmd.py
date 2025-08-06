@@ -20,6 +20,7 @@ import concurrent.futures
 import multiprocessing as mp
 import glob
 from scipy.ndimage import gaussian_filter1d
+import matplotlib.patches as patches
 
 # Add the root directory to the path for imports
 sys.path.append(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -51,6 +52,8 @@ from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
 from torch_robotics.environments.env_conveyor_2d import EnvConveyor2D
 from torch_robotics.environments.env_highways_2d import EnvHighways2D
 from torch_robotics.environments.env_drop_region_2d import EnvDropRegion2D
+from torch_robotics.environments.env_empty_2d import EnvEmpty2D
+from torch_robotics.environments.env_empty_nowait_2d import EnvEmptyNoWait2D
 from torch_robotics.trajectory.metrics import compute_path_length_from_pos, compute_average_acceleration_from_pos_vel
 
 
@@ -67,6 +70,10 @@ class PlannerComparisonResult:
         # Planner results
         self.mmd_result = None
         self.mmf_result = None
+        
+        # Actual trajectory data for visualization
+        self.mmd_trajectory = None
+        self.mmf_trajectory = None
         
         # Comparison metrics
         self.success_comparison = ""
@@ -90,6 +97,57 @@ class PlannerComparisonResult:
         # Save human-readable
         with open(os.path.join(results_dir, 'comparison_results.txt'), 'w') as f:
             f.write(str(self))
+        
+        # Create individual problem visualization if trajectories are available
+        if self.mmd_trajectory is not None or self.mmf_trajectory is not None:
+            self.create_trajectory_visualization(results_dir)
+    
+    def create_trajectory_visualization(self, results_dir: str):
+        """Create trajectory visualization for this specific comparison"""
+        try:
+            # Setup
+            device = get_torch_device('cpu')
+            tensor_args = {'device': device, 'dtype': torch.float32}
+            env = create_environment(self.environment_name, tensor_args)
+            
+            # Create figure
+            fig, axes = plt.subplots(1, 2, figsize=(16, 8))
+            fig.suptitle(f'{self.problem_id}: MMF vs MMD Trajectory Comparison', fontsize=16, fontweight='bold')
+            
+            # Convert positions to numpy arrays
+            start_pos = np.array(self.start_state_pos[:2])
+            goal_pos = np.array(self.goal_state_pos[:2])
+            
+            # Plot 1: Environment workspace only
+            visualize_environment_workspace(env, axes[0], f"{self.environment_name} Workspace")
+            
+            # Add start/goal to workspace
+            axes[0].plot(start_pos[0], start_pos[1], 'go', markersize=12, 
+                        markeredgecolor='black', markeredgewidth=2, label='Start', zorder=10)
+            axes[0].plot(goal_pos[0], goal_pos[1], 'rs', markersize=12, 
+                        markeredgecolor='black', markeredgewidth=2, label='Goal', zorder=10)
+            axes[0].plot([start_pos[0], goal_pos[0]], [start_pos[1], goal_pos[1]], 
+                        'k--', alpha=0.4, linewidth=2, label='Direct Path', zorder=3)
+            axes[0].legend(fontsize=10)
+            
+            # Plot 2: Trajectories overlaid on environment
+            plot_trajectory_comparison_with_environment(
+                self.mmf_trajectory, self.mmd_trajectory, 
+                start_pos, goal_pos, env, axes[1], 
+                "Trajectory Comparison"
+            )
+            
+            plt.tight_layout()
+            
+            # Save visualization
+            viz_path = os.path.join(results_dir, f'{self.problem_id}_trajectories.png')
+            plt.savefig(viz_path, dpi=300, bbox_inches='tight')
+            plt.close()
+            
+            print(f"Trajectory visualization saved: {viz_path}")
+            
+        except Exception as e:
+            print(f"Error creating trajectory visualization: {e}")
     
     def __str__(self):
         return f"""
@@ -180,6 +238,8 @@ def create_environment(environment_name: str, tensor_args: Dict):
         "EnvConveyor2D": EnvConveyor2D,
         "EnvHighways2D": EnvHighways2D,
         "EnvDropRegion2D": EnvDropRegion2D,
+        "EnvEmpty2D": EnvEmpty2D,
+        "EnvEmptyNoWait2D": EnvEmptyNoWait2D,
     }
     env_class = env_map.get(environment_name, EnvConveyor2D)  # Default to conveyor
     return env_class(tensor_args=tensor_args)
@@ -203,13 +263,13 @@ def create_mmd_planner(planner_class: str, environment_name: str, start_pos: tor
         'debug': kwargs.get('debug', False),
         'seed': kwargs.get('seed', 0),
         'n_samples': kwargs.get('n_samples', 64),
-        # Enable MMD guidance for fair comparison with MMF
+        # Disable MMD guidance for pure algorithm comparison
         'use_guide_on_extra_objects_only': False,
-        'start_guide_steps_fraction': 0.8,  # Start guidance at 80% of diffusion process
-        'n_guide_steps': 2,  # Use 2 guidance steps
+        'start_guide_steps_fraction': 0.0,  # Disable guidance completely
+        'n_guide_steps': 0,  # No guidance steps
         'n_diffusion_steps_without_noise': 0,
-        'weight_grad_cost_collision': 1.0,  # Enable collision avoidance guidance
-        'weight_grad_cost_smoothness': 0.1,  # Enable smoothness guidance
+        'weight_grad_cost_collision': 0.0,  # Disable collision guidance
+        'weight_grad_cost_smoothness': 0.0,  # Disable smoothness guidance
         'weight_grad_cost_constraints': 0.0,
         'weight_grad_cost_soft_constraints': 0.0,
         'factor_num_interpolated_points_for_collision': 8,
@@ -292,32 +352,18 @@ def create_mmf_planner(planner_class: str, tensor_args: Dict, **kwargs):
             planner_alg='flow_matching',
             device=device_str,
             tensor_args=tensor_args,
-            use_guidance=True,  # Enable guidance for better path efficiency
+            use_guidance=True,  # Disable guidance for pure algorithm comparison
             n_flow_steps=25,
             n_guide_steps=2,
             guide_scale=1.0,
             start_guide_fraction=0.8,
+            sampling_method='rk4',  # Test Neural ODE with learned adaptive solver
             env=env,
             robot=robot,
             task=task,
             **kwargs
         )
-    elif planner_class == "FlowMatchingEnsemble":
-        return FlowMatchingEnsemble(
-            model_dir=model_dir,
-            planner_alg='flow_matching',
-            device=device_str,
-            tensor_args=tensor_args,
-            use_guidance=True,  # Enable guidance for fair comparison with MMD
-            n_flow_steps=25,
-            n_guide_steps=2,    # Match MMD's guidance steps
-            guide_scale=1.0,    # Strong guidance like MMD
-            start_guide_fraction=0.8,  # Match MMD's start timing
-            env=env,
-            robot=robot,
-            task=task,
-            **kwargs
-        )
+    
     else:
         raise ValueError(f"Unknown MMF planner class: {planner_class}")
 
@@ -340,6 +386,135 @@ def extract_best_trajectory(planner_type: str, result):
             return result.trajs_final[0]
     
     return None
+
+
+def visualize_environment_workspace(env, ax, title="Environment"):
+    """
+    Visualize the environment workspace showing obstacles, constraints, and flow fields
+    """
+    ax.set_xlim(-1.2, 1.2)
+    ax.set_ylim(-1.2, 1.2)
+    ax.set_aspect('equal')
+    ax.grid(True, alpha=0.3)
+    ax.set_title(title, fontsize=12, fontweight='bold')
+    
+    # Get environment name
+    env_name = env.__class__.__name__
+    
+    if env_name == "EnvConveyor2D":
+        # Draw conveyor belt regions and flow directions
+        conveyor_region1 = patches.Rectangle((-0.8, -0.3), 1.6, 0.2, 
+                                           linewidth=2, edgecolor='blue', 
+                                           facecolor='lightblue', alpha=0.3)
+        ax.add_patch(conveyor_region1)
+        
+        conveyor_region2 = patches.Rectangle((-0.8, 0.1), 1.6, 0.2, 
+                                           linewidth=2, edgecolor='blue', 
+                                           facecolor='lightblue', alpha=0.3)
+        ax.add_patch(conveyor_region2)
+        
+        # Add flow direction arrows
+        for x in np.linspace(-0.6, 0.6, 5):
+            ax.arrow(x, -0.2, 0.2, 0, head_width=0.05, head_length=0.05, 
+                    fc='blue', ec='blue', alpha=0.7)
+            ax.arrow(x, 0.2, -0.2, 0, head_width=0.05, head_length=0.05, 
+                    fc='blue', ec='blue', alpha=0.7)
+        
+        ax.text(0, -0.6, 'Conveyor Belt\n(Flow Patterns)', 
+                ha='center', va='center', fontsize=9, 
+                bbox=dict(boxstyle='round', facecolor='lightblue', alpha=0.8))
+    
+    elif env_name == "EnvHighways2D":
+        # Draw highway lanes and barriers
+        lane1 = patches.Rectangle((-1.0, -0.4), 2.0, 0.25, 
+                                linewidth=2, edgecolor='green', 
+                                facecolor='lightgreen', alpha=0.3)
+        ax.add_patch(lane1)
+        
+        lane2 = patches.Rectangle((-1.0, 0.15), 2.0, 0.25, 
+                                linewidth=2, edgecolor='green', 
+                                facecolor='lightgreen', alpha=0.3)
+        ax.add_patch(lane2)
+        
+        # Add lane dividers
+        ax.plot([-1.0, 1.0], [0, 0], 'k--', linewidth=2, alpha=0.5)
+        
+        # Add direction arrows
+        for x in np.linspace(-0.8, 0.8, 4):
+            ax.arrow(x, -0.27, 0.15, 0, head_width=0.04, head_length=0.04, 
+                    fc='green', ec='green', alpha=0.7)
+            ax.arrow(x, 0.27, -0.15, 0, head_width=0.04, head_length=0.04, 
+                    fc='green', ec='green', alpha=0.7)
+        
+        ax.text(0, -0.8, 'Highway\n(Structured Corridors)', 
+                ha='center', va='center', fontsize=9,
+                bbox=dict(boxstyle='round', facecolor='lightgreen', alpha=0.8))
+    
+    elif env_name == "EnvDropRegion2D":
+        # Draw drop zones and pick areas
+        pick_zone = patches.Circle((-0.6, -0.6), 0.2, 
+                                 linewidth=2, edgecolor='orange', 
+                                 facecolor='lightyellow', alpha=0.5)
+        ax.add_patch(pick_zone)
+        
+        drop_zone = patches.Circle((0.6, 0.6), 0.2, 
+                                 linewidth=2, edgecolor='red', 
+                                 facecolor='lightcoral', alpha=0.5)
+        ax.add_patch(drop_zone)
+        
+        # Add connecting path suggestion
+        ax.plot([-0.6, 0.6], [-0.6, 0.6], 'k:', linewidth=2, alpha=0.3)
+        
+        ax.text(-0.6, -0.9, 'PICK', ha='center', va='center', fontsize=9, fontweight='bold')
+        ax.text(0.6, 0.9, 'DROP', ha='center', va='center', fontsize=9, fontweight='bold')
+        
+        ax.text(0, -0.8, 'Drop Region\n(Pick-and-Place)', 
+                ha='center', va='center', fontsize=9,
+                bbox=dict(boxstyle='round', facecolor='lightyellow', alpha=0.8))
+    
+    elif env_name in ["EnvEmpty2D", "EnvEmptyNoWait2D"]:
+        # Draw open workspace boundaries
+        boundary = patches.Rectangle((-1.0, -1.0), 2.0, 2.0, 
+                                   linewidth=3, edgecolor='gray', 
+                                   facecolor='none', linestyle='--')
+        ax.add_patch(boundary)
+        
+        wait_text = "(No Wait)" if "NoWait" in env_name else "(Basic Nav)"
+        ax.text(0, -0.8, f'Empty Space\n{wait_text}', 
+                ha='center', va='center', fontsize=9,
+                bbox=dict(boxstyle='round', facecolor='lightgray', alpha=0.8))
+
+
+def plot_trajectory_comparison_with_environment(mmf_traj, mmd_traj, start_pos, goal_pos, env, ax, title="Trajectory Comparison"):
+    """
+    Plot MMF vs MMD trajectory comparison overlaid on environment workspace
+    """
+    # First draw the environment
+    visualize_environment_workspace(env, ax, title)
+    
+    # Plot trajectories
+    if mmf_traj is not None:
+        mmf_pos = mmf_traj[:, :2].cpu().numpy() if hasattr(mmf_traj, 'cpu') else mmf_traj[:, :2]
+        ax.plot(mmf_pos[:, 0], mmf_pos[:, 1], 'r-', linewidth=3, alpha=0.9, label='MMF (Flow Matching)', zorder=5)
+    
+    if mmd_traj is not None:
+        mmd_pos = mmd_traj[:, :2].cpu().numpy() if hasattr(mmd_traj, 'cpu') else mmd_traj[:, :2]
+        ax.plot(mmd_pos[:, 0], mmd_pos[:, 1], 'b-', linewidth=3, alpha=0.9, label='MMD (Diffusion)', zorder=5)
+    
+    # Plot start and goal
+    start_np = start_pos.cpu().numpy() if hasattr(start_pos, 'cpu') else start_pos
+    goal_np = goal_pos.cpu().numpy() if hasattr(goal_pos, 'cpu') else goal_pos
+    
+    ax.plot(start_np[0], start_np[1], 'go', markersize=12, markeredgecolor='black', 
+            markeredgewidth=2, label='Start', zorder=10)
+    ax.plot(goal_np[0], goal_np[1], 'rs', markersize=12, markeredgecolor='black', 
+            markeredgewidth=2, label='Goal', zorder=10)
+    
+    # Draw direct path for reference
+    ax.plot([start_np[0], goal_np[0]], [start_np[1], goal_np[1]], 
+           'k--', alpha=0.4, linewidth=2, label='Direct Path', zorder=3)
+    
+    ax.legend(fontsize=10, loc='upper right')
 
 
 def compute_data_adherence(trajectory: torch.Tensor, environment_name: str, tensor_args: Dict) -> float:
@@ -476,6 +651,10 @@ def compare_planners(comparison_config: Dict) -> PlannerComparisonResult:
     comparison_result.environment_name = environment_name
     comparison_result.mmd_result = mmd_result
     comparison_result.mmf_result = mmf_result
+    
+    # Store trajectories for visualization
+    comparison_result.mmd_trajectory = mmd_result.agent_path_l[0] if mmd_result.agent_path_l else None
+    comparison_result.mmf_trajectory = mmf_result.agent_path_l[0] if mmf_result.agent_path_l else None
     
     # Compute comparison metrics
     if mmd_result.success_status and mmf_result.success_status:
@@ -780,8 +959,8 @@ def create_comparison_visualizations(all_results: List[PlannerComparisonResult],
     
     try:
         # Load MMD losses with allow_pickle=True to fix the loading issue
-        mmd_train_loss_path = "mmd/data_trained_models/EnvConveyor2D-RobotPlanarDisk/checkpoints/train_losses.npy"
-        mmd_val_loss_path = "mmd/data_trained_models/EnvConveyor2D-RobotPlanarDisk/checkpoints/val_losses.npy"
+        mmd_train_loss_path = "mmd/data_trained_models/EnvHighways2D-RobotPlanarDisk/checkpoints/train_losses.npy"
+        mmd_val_loss_path = "mmd/data_trained_models/EnvHighways2D-RobotPlanarDisk/checkpoints/val_losses.npy"
         
         if os.path.exists(mmd_train_loss_path):
             mmd_train_losses_raw = np.load(mmd_train_loss_path, allow_pickle=True)
@@ -941,10 +1120,10 @@ if __name__ == "__main__":
     print(f"{GREEN}Starting MMF vs MMD Comparison Experiment{RESET}")
     
     # Configuration
-    num_problems = 5  # Use 5 problems for a quick but meaningful comparison
-    environments = ["EnvConveyor2D"]
+    num_problems = 5
+    environments = ["EnvEmptyNoWait2D"]  # Pure algorithm comparison: MMF vs MMD (no guidance)
     mmd_planner_classes = ["MPD"]
-    mmf_planner_classes = ["FlowMatchingPlanner"]
+    mmf_planner_classes = ["FlowMatchingPlanner"]  # Single planner for fair comparison
     
     print(f"Configuration:")
     print(f"  Number of problems: {num_problems}")

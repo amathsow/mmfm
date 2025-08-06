@@ -34,7 +34,7 @@ try:
     from mmd.models.diffusion_models.temporal_unet import TemporalUnet, UNET_DIM_MULTS
     UNET_AVAILABLE = True
 except ImportError:
-    print("Warning: Could not import TemporalUnet from MMD. Using basic implementation.")
+    print("Warning: Could not import TemporalUnet from MMD.")
     UNET_AVAILABLE = False
 
 os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
@@ -42,67 +42,49 @@ os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
 
 @single_experiment_yaml
 def experiment(
-    ########################################################################
     # Dataset 
-    dataset_subdir: str = 'EnvDropRegion2D-RobotPlanarDisk',
+    dataset_subdir: str = 'EnvEmptyNoWait2D-RobotPlanarDisk',
     include_velocity: bool = True,
 
-    ########################################################################
-    # Improved Flow Matching Model
-    model_class: str = 'FlowMatchingModel',
-    n_flow_steps: int = 25,
-    sigma_min: float = 0.0001,      
+    # Flow Matching Model 
+    model_class: str = 'FlowMatchingModel',  
+    n_flow_steps: int = 25,  
+    sigma_min: float = 0.0001,
+    
+    # Loss function options:
+    # - 'flow_matching': Standard flow matching loss
+    # - 'optimal_transport': Optimal transport flow matching (recommended for shorter paths)
+    # - 'conditional_flow_matching': Conditional flow matching 
+    # - 'rectified_flow': Rectified flow matching (straighter trajectories)
+    loss_class: str = 'FlowMatchingLoss',
+    loss_type: str = 'optimal_transport',
+    
     # UNet architecture parameters 
     unet_input_dim: int = 32,
-    unet_dim_mults_option: int = 0,   # Simple architecture (1,2,4)
-
-    # New parameters for improved model
-    smoothness_weight: float = 0.01,
-    guide_scale: float = 2.0,
-    start_guide_fraction: float = 0.5,
-    use_velocity_conditioning: bool = True,
-
-    ########################################################################
-    # Loss
-    loss_class: str = 'FlowMatchingLoss',
-    loss_type: str = 'flow_matching',
+    unet_dim_mults_option: int = 0,  # 0: (1,2,4), 1: (1,2,4,8), 2: (1,1,2,2,4,4)
 
     # Training parameters 
     batch_size: int = 64,         
     lr: float = 3e-4,              
     num_train_steps: int = 500000,  
     
-    # RECTIFIED FLOW:
-    use_corrected_loss: bool = True, 
-
     # EMA parameters for stability
     use_ema: bool = True,
     ema_decay: float = 0.995,     
     step_start_ema: int = 1000,   
     update_ema_every: int = 10,   
 
-    use_amp: bool = False,
-
-    # DISABLED: Learning rate scheduler 
-    use_scheduler: bool = False,   
-    scheduler_type: str = 'cosine',
-
-    # monitoring 
+    # Monitoring 
     steps_til_summary: int = 1000,    
     summary_class: str = 'SummaryTrajectoryGeneration',
-
     steps_til_ckpt: int = 5000,      
 
-    ########################################################################
+    # System
     device: str = 'cuda',
     debug: bool = False,  
-
-    ########################################################################
-    # MANDATORY
     seed: int = 0,
     results_dir: str = 'logs',
 
-    ########################################################################
     # WandB
     wandb_mode: str = 'online',
     wandb_entity: str = None,
@@ -136,13 +118,6 @@ def experiment(
     if not UNET_AVAILABLE:
         raise ImportError("TemporalUnet not available. Please ensure MMD is properly installed.")
     
-    # Simplified Flow matching configuration
-    flow_matching_configs = dict(
-        n_flow_steps=n_flow_steps,
-        sigma_min=sigma_min,
-        loss_type=loss_type,
-    )
-
     # UNet configuration 
     unet_configs = dict(
         state_dim=state_dim,
@@ -150,8 +125,20 @@ def experiment(
         unet_input_dim=unet_input_dim,
         dim_mults=UNET_DIM_MULTS[unet_dim_mults_option], 
     )
+    
+    # Flow matching configuration
+    # Note: ODE solvers are used during inference, not training
+    # Available inference solvers: 'euler', 'rk4', 'rkf45'
+    # - 'euler': Fast but less accurate
+    # - 'rk4': Good balance of speed and accuracy  
+    # - 'rkf45': Most accurate but slower (adaptive step size)
+    flow_matching_configs = dict(
+        n_flow_steps=n_flow_steps,
+        sigma_min=sigma_min,
+        loss_type=loss_type,
+    )
 
-    # Model creation 
+    # Model creation
     model = get_model(
         model_class=model_class,
         model=TemporalUnet(**unet_configs),  
@@ -161,6 +148,7 @@ def experiment(
         **flow_matching_configs,
         **unet_configs,
     )
+    model = model.to(device)
     
     # Loss
     loss_fn = val_loss_fn = get_loss(
@@ -172,17 +160,18 @@ def experiment(
         summary_class=summary_class,
     )
 
-    # Print simplified configuration
-    print(f"  Flow Matching Training Configuration:")
+    # Print configuration
+    print(f"Flow Matching Training Configuration:")
     print(f"  Dataset: {dataset_subdir}")
+    print(f"  Model: {model_class}")
+    print(f"  Loss type: {loss_type}")
     print(f"  Flow steps: {n_flow_steps}")
-    print(f"  Sigma min: {sigma_min}")
     print(f"  Training steps: {num_train_steps}")
     print(f"  Batch size: {batch_size}")
     print(f"  Learning rate: {lr}")
     print(f"  EMA: {use_ema}")
 
-    # Train with simplified configuration
+    # Train
     trainer.train(
         model=model,
         train_dataloader=train_dataloader,
@@ -197,7 +186,7 @@ def experiment(
         val_loss_fn=val_loss_fn,
         steps_til_summary=steps_til_summary,
         steps_til_checkpoint=steps_til_ckpt,
-        # training stability parameters
+        # Training stability
         clip_grad=True,
         clip_grad_max_norm=0.1,  
         # EMA parameters 
@@ -205,7 +194,6 @@ def experiment(
         ema_decay=ema_decay,
         step_start_ema=step_start_ema,
         update_ema_every=update_ema_every,
-        use_amp=use_amp,
         debug=debug,
         tensor_args=tensor_args,
         # WandB parameters
@@ -217,5 +205,4 @@ def experiment(
 
 
 if __name__ == '__main__':
-    # Leave unchanged
     run_experiment(experiment) 

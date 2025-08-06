@@ -53,6 +53,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                  n_local_inference_denoising_steps: int = 20,
                  # Other parameters
                  debug: bool = False,
+                 results_dir: str = None,  # Add results_dir for CBS compatibility
                  **kwargs):
         
         super().__init__()
@@ -61,6 +62,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         self.planner_alg = planner_alg
         self.device = get_torch_device(device)
         self.tensor_args = tensor_args or {'device': self.device, 'dtype': torch.float32}
+        self.results_dir = results_dir or "results"  # Set default results directory
         
         # Flow matching parameters
         self.n_flow_steps = n_flow_steps
@@ -85,6 +87,10 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         
         # Load model
         self.model = self._load_model()
+        
+        # Load/create robot and task objects if not provided (using MMD's approach)
+        if self.robot is None or self.task is None:
+            self._load_dataset_objects()
         
         # Setup guidance system
         self._setup_guidance_system()
@@ -210,6 +216,52 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         except:
             return 0
 
+    def _load_dataset_objects(self):
+        """Load/create robot and task objects using copied MMD dataset implementation"""
+        try:
+            # Load training configuration to get dataset_subdir
+            config_path = os.path.join(self.model_dir, 'args.yaml')
+            if not os.path.exists(config_path):
+                raise ValueError(f"No config file found at {config_path}")
+                
+            import yaml
+            with open(config_path, 'r') as f:
+                config = yaml.safe_load(f)
+            
+            dataset_subdir = config.get('dataset_subdir', '')
+            if not dataset_subdir:
+                raise ValueError(f"No dataset_subdir found in config")
+            
+            # Use the copied MMD dataset implementation (no external dependency)
+            from mmf.datasets.mmd_trajectories import TrajectoryDataset
+            dataset = TrajectoryDataset(
+                dataset_subdir=dataset_subdir,
+                include_velocity=False,
+                normalizer='LimitsNormalizer',
+                use_extra_objects=True,
+                obstacle_cutoff_margin=0.05,
+                tensor_args=self.tensor_args
+            )
+            
+            # Extract robot, task, and env from the dataset (same as MMD approach)
+            self.robot = dataset.robot
+            self.task = dataset.task
+            self.env = dataset.env
+            
+            print(f"✅ Loaded robot, task, and env from copied MMD dataset implementation")
+                
+        except Exception as e:
+            print(f"⚠️  Error loading dataset objects: {e}")
+            # Fallback to minimal implementation
+            if not hasattr(self, 'task') or self.task is None:
+                self.task = self._create_minimal_task()
+            
+        # Ensure robot exists
+        if self.robot is None:
+            from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
+            self.robot = RobotPlanarDisk(tensor_args=self.tensor_args)
+            print("✅ Created default RobotPlanarDisk")
+
     def _setup_guidance_system(self):
         """Setup the guidance system with environment and robot"""
         if not self.use_guidance:
@@ -322,7 +374,8 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                 hard_conds=hard_conds,
                 n_samples=kwargs.get('n_samples', self.n_samples),
                 horizon=horizon,
-                return_chain=False
+                return_chain=False,
+                sampling_method=kwargs.get('sampling_method', 'euler')  # Pass sampling method
             )
         
         # Evaluate trajectories
@@ -515,7 +568,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         planner_output = PlannerOutput(
             trajs_final=trajectories,
             trajs_final_coll_free=trajs_coll_free,
-            trajs_final_coll_free_idxs=trajs_coll_free_idxs,
+            trajs_final_free_idxs=trajs_coll_free_idxs,  # CBS expects this name
             trajs_final_coll=trajs_coll,
             trajs_final_coll_idxs=trajs_coll_idxs,
             path_len_coll_free=path_len_coll_free,

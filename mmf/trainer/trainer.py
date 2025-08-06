@@ -41,9 +41,9 @@ def save_model_to_disk(model, epoch, total_steps, checkpoints_dir=None, prefix='
     torch.save(model.state_dict(), os.path.join(checkpoints_dir, f'{prefix}current_state_dict.pth'))
     torch.save(model.state_dict(), os.path.join(checkpoints_dir, f'{prefix}epoch_{epoch:04d}_iter_{total_steps:06d}_state_dict.pth'))
     
-    # For full model saving, temporarily remove wandb hooks to avoid pickling issues
+    # For full model saving
     try:
-        # Save full model (try to handle wandb hooks)
+        # Save full model 
         torch.save(model, os.path.join(checkpoints_dir, f'{prefix}current.pth'))
         torch.save(model, os.path.join(checkpoints_dir, f'{prefix}epoch_{epoch:04d}_iter_{total_steps:06d}.pth'))
     except Exception as e:
@@ -109,7 +109,7 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
           clip_grad_max_norm=1.0,
           val_loss_fn=None,
           optimizers=None, steps_per_validation=100, max_steps=None,
-          # NEW: EMA parameters matching MMD
+          # EMA parameters 
           use_ema: bool = True,
           ema_decay: float = 0.995, 
           step_start_ema: int = 1000, 
@@ -157,9 +157,9 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                 **kwargs
             }
         )
-        print(f"📊 WandB logging enabled: {wandb_project}")
+        print(f"WandB logging enabled: {wandb_project}")
     else:
-        print(f"📊 WandB logging disabled")
+        print(f"WandB logging disabled")
     
     print(f"Training Configuration:")
     ema_model = None
@@ -180,12 +180,12 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizers[0], T_max=T_max, eta_min=eta_min
         )
-        print(f"  📈 Cosine LR scheduler: T_max={T_max}, eta_min={eta_min}")
+        print(f"  Cosine LR scheduler: T_max={T_max}, eta_min={eta_min}")
     else:
-        print(f"  📈 No LR scheduler")
+        print(f"  No LR scheduler")
 
     # No sigma scheduling - keep sigma_min constant
-    print(f"  🔧 Sigma_min: {model.sigma_min if hasattr(model, 'sigma_min') else 'N/A'} (constant)")
+    print(f" Sigma_min: {model.sigma_min if hasattr(model, 'sigma_min') else 'N/A'} (constant)")
 
 
     # Automatic Mixed Precision
@@ -232,8 +232,8 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
                     # Extract hard conditioning from the batch
                     # This is a critical step to ensure the model learns to respect start/goal constraints
                     hard_conds = {
-                        0: train_batch_dict['traj_normalized'][:, 0, :],  # FIXED: use 'traj_normalized'
-                        -1: train_batch_dict['traj_normalized'][:, -1, :]  # FIXED: use 'traj_normalized'
+                        0: train_batch_dict['traj_normalized'][:, 0, :], 
+                        -1: train_batch_dict['traj_normalized'][:, -1, :]  
                     }
 
                     # Compute losses
@@ -333,8 +333,8 @@ def train(model=None, train_dataloader=None, epochs=None, lr=None, steps_til_sum
 
                             # Extract hard conditioning from validation batch
                             hard_conds = {
-                                0: val_batch_dict['traj_normalized'][:, 0, :],  # FIXED: use 'traj_normalized'
-                                -1: val_batch_dict['traj_normalized'][:, -1, :]  # FIXED: use 'traj_normalized'
+                                0: val_batch_dict['traj_normalized'][:, 0, :],  
+                                -1: val_batch_dict['traj_normalized'][:, -1, :] 
                             }
 
                             val_loss_dict, _ = val_loss_fn(

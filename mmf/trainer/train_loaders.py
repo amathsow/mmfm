@@ -1,5 +1,5 @@
 """
-Simple train_loaders.py matching MMD's approach exactly
+train_loaders.py for MMF
 """
 import os
 import torch
@@ -16,7 +16,7 @@ from mmd.models.diffusion_models.temporal_unet import TemporalUnet, UNET_DIM_MUL
 
 
 def model_loader(model_load_function):
-    """Decorator that adds submodules to model (matching MMD exactly)"""
+    """Decorator that adds submodules to model """
     @wraps(model_load_function)
     def wrapper(**kwargs):
         # Inject submodels if any
@@ -36,7 +36,7 @@ def model_loader(model_load_function):
 
 
 def pretrain_helper(model_load_function):
-    """Decorator that saves model kwargs (matching MMD exactly)"""
+    """Decorator that saves model kwargs """
     @wraps(model_load_function)
     def wrapper(**kwargs):
         # Run the experiment
@@ -52,14 +52,14 @@ def pretrain_helper(model_load_function):
 def get_model(model_class=None, checkpoint_path=None,
               freeze_loaded_model=False,
               tensor_args=None,
-              model=None,  # Pre-built model (training case)
-              # UNet config parameters (planner case)
+              model=None,  
+              # UNet config parameters 
               state_dim=None,
               n_support_points=None,
               unet_input_dim=None,
               dim_mults_option=None,
               **kwargs):
-    """Get model (matching MMD's approach exactly)"""
+    """Get model """
     if checkpoint_path is not None:
         model = torch.load(checkpoint_path)
         if freeze_loaded_model:
@@ -91,7 +91,7 @@ def get_model(model_class=None, checkpoint_path=None,
 
 @pretrain_helper
 def get_pretrain_model(model_class=None, device=None, checkpoint_path=None, **kwargs):
-    """Get pretrained model (matching MMD's approach exactly)"""
+    """Get pretrained model """
     if model_class == 'FlowMatchingModel':
         model = FlowMatchingModel(**kwargs).to(device)
     else:
@@ -104,7 +104,7 @@ def get_pretrain_model(model_class=None, device=None, checkpoint_path=None, **kw
 
 
 def build_module(model_class=None, submodules=None, **kwargs):
-    """Build module with submodules (matching MMD's approach exactly)"""
+    """Build module with submodules """
     if submodules is not None:
         for key, value in submodules.items():
             kwargs[key] = build_module(**value)
@@ -129,19 +129,19 @@ def get_loss(loss_class=None, **kwargs):
 
 def get_dataset(dataset_class=None,
                 dataset_subdir=None,
-                batch_size=2,
+                batch_size=64,
                 val_set_size=0.05,
                 results_dir=None,
                 save_indices=False,
                 **kwargs):
-    """Get dataset and dataloaders (matching MMD's approach exactly)"""
+    """Get dataset and dataloaders """
     if dataset_class == 'TrajectoryDataset':
         print('\n---------------Loading data')
         
-        # Construct full dataset path - FIXED to use mmf/data_trajectories
+        # Construct full dataset path 
         import git
         repo = git.Repo('.', search_parent_directories=True)
-        dataset_base_dir = os.path.join(repo.working_dir, 'mmf', 'data_trajectories')  # FIXED: added 'mmf'
+        dataset_base_dir = os.path.join(repo.working_dir, 'mmf', 'data_trajectories')  
         full_data_dir = os.path.join(dataset_base_dir, dataset_subdir)
         
         # MMF's TrajectoryDataset uses 'data_dir' instead of 'dataset_subdir'
@@ -164,7 +164,7 @@ def get_dataset(dataset_class=None,
 
 
 def get_summary(summary_class=None, **kwargs):
-    """Get summary function (matching MMD's approach exactly)"""
+    """Get summary function """
     if summary_class == 'SummaryTrajectoryGeneration':
         from mmf.trainer.summary import SummaryTrajectoryGeneration
         return SummaryTrajectoryGeneration.write_summary
