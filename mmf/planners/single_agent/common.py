@@ -43,7 +43,7 @@ class PlannerOutput:
     trajs_final: torch.Tensor = None  # [n_samples, horizon, state_dim]
     trajs_final_coll_free: torch.Tensor = None  # [n_coll_free, horizon, state_dim]
     trajs_final_coll_free_idxs: torch.Tensor = None  # [n_coll_free]
-    trajs_final_free_idxs: torch.Tensor = None  # [n_coll_free] - alias for CBS compatibility
+    trajs_final_free_idxs: torch.Tensor = None  # [n_coll_free] - 
     trajs_final_coll: torch.Tensor = None  # [n_coll, horizon, state_dim]
     trajs_final_coll_idxs: torch.Tensor = None  # [n_coll]
     

@@ -6,6 +6,43 @@ This is a Flow Matching approach for robot motion planning that can handle both 
 
 MMF trains neural networks to plan robot trajectories using flow matching. Think of it as learning to transform random noise into smooth robot paths that avoid obstacles and reach goals. For multiple robots, it uses CBS (Conflict-Based Search) to coordinate them without collisions.
 
+## Project Structure
+
+```
+mmfm/
+├── mmf/                                    # Main MMF package
+│   ├── models/                            # Neural network models
+│   │   └── flow_matching/                 # Flow matching models
+│   │       ├── flow_matching_model.py     # Core flow matching model
+│   │       └── flow_matching_guides.py    # Physics-based guidance system
+│   ├── planners/                          # Motion planners
+│   │   ├── single_agent/                  # Single robot planners
+│   │   │   ├── flow_matching_planner.py   # Main MMF planner
+│   │   │   └── common.py                  # Shared planner utilities
+│   │   └── multi_agent/                   # Multi-robot coordination
+│   │       ├── cbs.py                     # Conflict-Based Search
+│   │       └── prioritized_planning.py    # Priority-based coordination
+│   ├── scripts/                           # Executable scripts
+│   │   ├── train_flow_matching/           # Training scripts
+│   │   │   ├── train.py                   # Main training script
+│   │   │   └── launch_train_01.py         # Batch training launcher
+│   │   ├── inference/                     # Inference scripts
+│   │   │   ├── inference_flow_matching.py # Single robot inference
+│   │   │   └── inference_multi_agent.py   # Multi-robot inference
+│   │   └── comparison/                    # Performance comparison
+│   │       └── compare_mmf_vs_mmd.py      # MMF vs MMD benchmarks
+│   ├── datasets/                          # Data loading and processing
+│   │   ├── mmd_trajectories.py           # Trajectory dataset (copied from MMD)
+│   │   └── normalization.py              # Data normalization utilities
+│   ├── trainer/                           # Training infrastructure
+│   │   └── train_loaders.py              # Model and dataset loaders
+│   └── utils/                             # Utility functions
+│       └── loading.py                     # Configuration loading
+├── train_flow_matching.sh                 # Training script
+├── mmf_trained_models/                    # Saved trained models
+└── README.md                              # This file
+```
+
 ## How to Use MMF
 
 ### Training a Model
@@ -100,17 +137,4 @@ cd mmfm
 conda activate mmd
 ```
 
-## File Structure
 
-- `mmf/models/flow_matching/`: Core flow matching models
-- `mmf/planners/single_agent/`: Single robot planners
-- `mmf/planners/multi_agent/`: Multi-robot coordination (CBS, PP)
-- `mmf/scripts/train_flow_matching/`: Training scripts
-- `mmf/scripts/inference/`: Inference scripts for single and multi-robot
-- `mmf/scripts/comparison/`: Compare MMF vs MMD performance
-
-## Results
-
-The multi-agent system successfully coordinates 3 robots in about 7 seconds using CBS. Single robot planning is much faster (under 1 second). The system generates smooth trajectories that follow the training data patterns while avoiding collisions.
-
-For questions or issues, check the code or create an issue on GitHub.
