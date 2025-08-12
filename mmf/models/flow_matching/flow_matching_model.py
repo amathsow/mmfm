@@ -1,5 +1,8 @@
 """
 Flow Matching Model for Trajectory Generation
+
+This module implements the core Flow Matching model for robot trajectory generation.
+Flow matching learns a vector field that transforms noise into smooth robot trajectories.
 """
 import torch
 import torch.nn as nn
@@ -25,25 +28,49 @@ except ImportError:
 
 
 def make_timesteps(batch_size, i, device):
-    """Create timestep tensor for batch"""
+    """
+    Create timestep tensor for batch processing during training/inference.
+    
+    Used in: Training loop to create time embeddings for the neural network
+    
+    Args:
+        batch_size: Number of trajectories in batch
+        i: Current timestep index
+        device: PyTorch device (CPU/GPU)
+    
+    Returns:
+        Tensor of shape (batch_size,) with timestep values
+    """
     t = torch.full((batch_size,), i, device=device, dtype=torch.long)
     return t
 
 
 def build_context(model, dataset, input_dict):
-    """Build context for conditioning"""
+    """
+    Build context information for conditioning the model during training.
+    
+    Used in: Training loop to provide environment and task information to the model
+    
+    Args:
+        model: FlowMatchingModel instance
+        dataset: Training dataset containing environment/task info
+        input_dict: Dictionary with normalized data fields
+    
+    Returns:
+        Dictionary with 'env' and 'tasks' context or None if no context model
+    """
     context = None
     if model.context_model is not None:
         context = dict()
         
-        # Environment context
+        # Environment context (obstacles, workspace layout)
         if hasattr(dataset, 'variable_environment') and dataset.variable_environment:
             if hasattr(dataset, 'field_key_env'):
                 env_key = f'{dataset.field_key_env}_normalized'
                 if env_key in input_dict:
                     context['env'] = input_dict[env_key]
 
-        # Task context
+        # Task context (goals, waypoints, task-specific info)
         if hasattr(dataset, 'field_key_task'):
             task_key = f'{dataset.field_key_task}_normalized'
             if task_key in input_dict:
@@ -52,61 +79,121 @@ def build_context(model, dataset, input_dict):
 
 
 class FlowMatchingModel(nn.Module, ABC):
-    """Flow Matching model for trajectory generation"""
+    """
+    Core Flow Matching model for robot trajectory generation.
+    
+    This model learns a vector field that transforms noise into smooth robot trajectories.
+    Unlike diffusion models, flow matching uses a continuous-time approach with ODEs.
+    
+    Used in:
+    - Training: Learns to predict vector fields from trajectory data
+    - Inference: Generates new trajectories by integrating the learned vector field
+    - Multi-robot planning: Provides single-robot trajectories for CBS coordination
+    
+    Key concepts:
+    - Vector field: Direction and magnitude of change at each point in trajectory space
+    - Flow matching: Learning the optimal transport between noise and data distributions
+    - ODE integration: Numerical methods to follow the vector field from noise to trajectory
+    """
 
     def __init__(self,
-                 model=None,
-                 n_flow_steps=25,
-                 sigma_min=1e-4,
-                 loss_type='flow_matching',
-                 context_model=None,
-                 use_guidance=True,
-                 guide_manager=None,
-                 n_guide_steps=2,
-                 guide_scale=1.0,
-                 start_guide_fraction=0.8,
+                 model=None,                    # Neural network backbone (usually TemporalUNet)
+                 n_flow_steps=25,              # Number of integration steps during inference
+                 sigma_min=1e-4,               # Minimum noise level
+                 loss_type='flow_matching',    # Type of loss function to use
+                 context_model=None,           # Model for processing environment/task context
+                 use_guidance=True,            # Whether to use physics-based guidance
+                 guide_manager=None,           # Manager for physics guides
+                 n_guide_steps=2,              # Number of guidance steps per integration step
+                 guide_scale=1.0,              # Scaling factor for guidance gradients
+                 start_guide_fraction=0.8,     # When to start applying guidance (0.8 = last 20% of flow)
                  **kwargs):
         super().__init__()
 
-        self.model = model
-        self.context_model = context_model
-        self.n_flow_steps = n_flow_steps
-        self.state_dim = self.model.state_dim
-        self.sigma_min = sigma_min
-        self.loss_type = loss_type
+        self.model = model  # Neural network that predicts vector field
+        self.context_model = context_model  # Processes environment/task info
+        self.n_flow_steps = n_flow_steps  # Integration steps for ODE solver
+        self.state_dim = self.model.state_dim  # Dimension of robot state (position + velocity)
+        self.sigma_min = sigma_min  # Minimum noise for numerical stability
+        self.loss_type = loss_type  # Which loss function to use during training
         
-        # Guidance parameters
+        # Guidance parameters (physics-based corrections during inference)
         self.use_guidance = use_guidance
         self.guide_manager = guide_manager
         self.n_guide_steps = n_guide_steps
         self.guide_scale = guide_scale
         self.start_guide_fraction = start_guide_fraction
         
-        # Available sampling methods
+        # Available ODE integration methods
         self.available_sampling_methods = ['euler', 'rk4', 'rkf45']
 
     @classmethod
     def get_available_sampling_methods(cls):
-        """Get list of available ODE sampling methods"""
+        """
+        Get list of available ODE integration methods for inference.
+        
+        Used in: Inference scripts to choose integration method
+        
+        Returns:
+            List of method names: ['euler', 'rk4', 'rkf45']
+            - euler: Fast, first-order accuracy
+            - rk4: Slower, fourth-order accuracy (more precise)
+            - rkf45: Adaptive step size, good balance of speed/accuracy
+        """
         return ['euler', 'rk4', 'rkf45']
 
     def set_guide_manager(self, guide_manager):
-        """Set the guidance manager"""
+        """
+        Set the physics-based guidance system.
+        
+        Used in: Planner initialization to add collision avoidance and smoothness
+        
+        Args:
+            guide_manager: FlowMatchingGuideManager with physics constraints
+        """
         self.guide_manager = guide_manager
         if guide_manager is not None:
             self.use_guidance = True
 
     def disable_guidance(self):
-        """Disable guidance system"""
+        """
+        Disable physics-based guidance system.
+        
+        Used in: Debugging or when you want pure neural network predictions
+        """
         self.use_guidance = False
         self.guide_manager = None
 
     def forward(self, x, t, context=None):
-        """Forward pass through the model"""
+        """
+        Forward pass through the neural network.
+        
+        Used in: Training and inference to predict vector field
+        
+        Args:
+            x: Current trajectory state [batch, horizon, state_dim]
+            t: Current time in flow [batch]
+            context: Environment/task information (optional)
+        
+        Returns:
+            Predicted vector field [batch, horizon, state_dim]
+        """
         return self.model(x, t, context=context)
 
     def predict_vector_field(self, x_t, t, context=None):
-        """Predict the vector field at time t"""
+        """
+        Predict the vector field at current time and state.
+        
+        Used in: ODE integration during inference
+        
+        Args:
+            x_t: Current trajectory [batch, horizon, state_dim]
+            t: Current time [batch]
+            context: Environment/task context
+        
+        Returns:
+            Vector field (direction of change) [batch, horizon, state_dim]
+        """
         return self.forward(x_t, t, context=context)
 
     def sample_trajectory(self, 
@@ -115,22 +202,36 @@ class FlowMatchingModel(nn.Module, ABC):
                          n_samples=1,
                          horizon=64,
                          sampling_method='euler'):
-        """Sample trajectories using flow matching"""
+        """
+        Generate trajectories by integrating the learned vector field.
+        
+        Used in: Inference to create robot trajectories from start to goal
+        
+        Args:
+            context: Environment/task information
+            hard_conds: Fixed waypoints {timestep: state} (e.g., {0: start, -1: goal})
+            n_samples: Number of trajectories to generate
+            horizon: Length of trajectories (number of waypoints)
+            sampling_method: ODE integration method ('euler', 'rk4', 'rkf45')
+        
+        Returns:
+            Generated trajectories [n_samples, horizon, state_dim]
+        """
         
         device = next(self.parameters()).device
         
-        # Initialize from noise
+        # Start from random noise (this gets transformed into smooth trajectories)
         x = torch.randn(n_samples, horizon, self.state_dim, device=device)
         
-        # Apply hard conditioning
+        # Apply hard constraints (start/goal positions that must be satisfied)
         if hard_conds is not None:
             for t_cond, value in hard_conds.items():
-                if t_cond == -1:
+                if t_cond == -1:  # -1 means final timestep
                     t_cond = horizon - 1
                 if 0 <= t_cond < horizon:
                     x[:, t_cond] = value.expand(n_samples, -1)
         
-        # Sample using specified method
+        # Choose ODE integration method
         if sampling_method == 'euler':
             return self._sample_with_euler(x, context, hard_conds)
         elif sampling_method == 'rk4':
@@ -141,24 +242,36 @@ class FlowMatchingModel(nn.Module, ABC):
             raise ValueError(f"Unknown sampling method: {sampling_method}")
 
     def _sample_with_euler(self, x, context=None, hard_conds=None):
-        """Sample using Euler method"""
-        dt = 1.0 / self.n_flow_steps
+        """
+        Euler method for ODE integration (first-order, fast but less accurate).
+        
+        Used in: Fast inference when speed is more important than precision
+        
+        Args:
+            x: Initial trajectory (noise) [batch, horizon, state_dim]
+            context: Environment/task context
+            hard_conds: Fixed waypoints to maintain
+        
+        Returns:
+            Final trajectory after integration [batch, horizon, state_dim]
+        """
+        dt = 1.0 / self.n_flow_steps  # Time step size
         
         for i in range(self.n_flow_steps):
-            t_current = i / self.n_flow_steps
+            t_current = i / self.n_flow_steps  # Current time in [0,1]
             t_batch = torch.full((x.shape[0],), t_current, device=x.device)
             
-            # Predict vector field
+            # Get vector field prediction from neural network
             v_pred = self.predict_vector_field(x, t_batch, context=context)
             
-            # Apply guidance
+            # Apply physics-based guidance (collision avoidance, smoothness)
             if self.use_guidance and self.guide_manager is not None:
                 v_pred = self._apply_guidance(x, v_pred, t_current)
             
-            # Euler step
+            # Euler integration step: x_new = x + dt * dx/dt
             x = x + dt * v_pred
             
-            # Apply hard conditioning
+            # Re-apply hard constraints after each step
             if hard_conds is not None:
                 for t_cond, value in hard_conds.items():
                     if t_cond == -1:
@@ -169,14 +282,26 @@ class FlowMatchingModel(nn.Module, ABC):
         return x
 
     def _sample_with_rk4(self, x, context=None, hard_conds=None):
-        """Sample using 4th-order Runge-Kutta method"""
+        """
+        4th-order Runge-Kutta method (higher accuracy but slower).
+        
+        Used in: High-quality inference when precision is important
+        
+        Args:
+            x: Initial trajectory [batch, horizon, state_dim]
+            context: Environment/task context
+            hard_conds: Fixed waypoints
+        
+        Returns:
+            Integrated trajectory [batch, horizon, state_dim]
+        """
         dt = 1.0 / self.n_flow_steps
         
         for i in range(self.n_flow_steps):
             t_current = i / self.n_flow_steps
             t_batch = torch.full((x.shape[0],), t_current, device=x.device)
             
-            # RK4 steps
+            # RK4 method: compute 4 slope estimates and combine them
             k1 = self.predict_vector_field(x, t_batch, context=context)
             if self.use_guidance and self.guide_manager is not None:
                 k1 = self._apply_guidance(x, k1, t_current)
@@ -193,10 +318,10 @@ class FlowMatchingModel(nn.Module, ABC):
             if self.use_guidance and self.guide_manager is not None:
                 k4 = self._apply_guidance(x + dt * k3, k4, t_current + dt)
             
-            # Combine
+            # Weighted combination of slopes
             x = x + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
             
-            # Apply hard conditioning
+            # Re-apply hard constraints
             if hard_conds is not None:
                 for t_cond, value in hard_conds.items():
                     if t_cond == -1:
@@ -207,14 +332,26 @@ class FlowMatchingModel(nn.Module, ABC):
         return x
 
     def _sample_with_rkf45(self, x, context=None, hard_conds=None):
-        """Sample using Runge-Kutta-Fehlberg adaptive method"""
+        """
+        Runge-Kutta-Fehlberg method with adaptive step sizing.
+        
+        Used in: Balanced inference (good accuracy with reasonable speed)
+        
+        Args:
+            x: Initial trajectory [batch, horizon, state_dim]
+            context: Environment/task context
+            hard_conds: Fixed waypoints
+        
+        Returns:
+            Integrated trajectory [batch, horizon, state_dim]
+        """
         dt = 1.0 / self.n_flow_steps
         
         for i in range(self.n_flow_steps):
             t_current = i / self.n_flow_steps
             t_batch = torch.full((x.shape[0],), t_current, device=x.device)
             
-            # RKF45 coefficients
+            # RKF45 coefficients (simplified version)
             k1 = self.predict_vector_field(x, t_batch, context=context)
             if self.use_guidance and self.guide_manager is not None:
                 k1 = self._apply_guidance(x, k1, t_current)
@@ -230,7 +367,7 @@ class FlowMatchingModel(nn.Module, ABC):
             # Use 4th order estimate
             x = x + dt * (2*k1 + 3*k2 + 4*k3) / 9
             
-            # Apply hard conditioning
+            # Re-apply hard constraints
             if hard_conds is not None:
                 for t_cond, value in hard_conds.items():
                     if t_cond == -1:
@@ -241,23 +378,35 @@ class FlowMatchingModel(nn.Module, ABC):
         return x
 
     def _apply_guidance(self, x, v_pred, t):
-        """Apply physics-based guidance to vector field"""
+        """
+        Apply physics-based guidance to the predicted vector field.
+        
+        Used in: Inference to add collision avoidance and smoothness constraints
+        
+        Args:
+            x: Current trajectory [batch, horizon, state_dim]
+            v_pred: Predicted vector field from neural network
+            t: Current time in flow [0,1]
+        
+        Returns:
+            Modified vector field with physics constraints applied
+        """
         if not self.use_guidance or self.guide_manager is None:
             return v_pred
         
-        # Only apply guidance in later stages of flow
+        # Only apply guidance in later stages (when trajectory is more formed)
         if t < self.start_guide_fraction:
             return v_pred
         
         try:
-            # Get guidance gradients
+            # Get physics-based corrections (collision avoidance, smoothness)
             guidance_grad = self.guide_manager.compute_guidance_gradients(x, t)
             
-            # Scale and apply guidance
+            # Combine neural network prediction with physics constraints
             v_guided = v_pred - self.guide_scale * guidance_grad
             return v_guided
         except Exception as e:
-            # Fallback to unguided if guidance fails
+            # If guidance fails, fall back to pure neural network prediction
             return v_pred
 
     def run_inference(self,
@@ -267,9 +416,24 @@ class FlowMatchingModel(nn.Module, ABC):
                      horizon=64,
                      return_chain=False,
                      sampling_method='euler'):
-        """Run inference to generate trajectories"""
+        """
+        Main inference method to generate robot trajectories.
         
-        with torch.no_grad():
+        Used in: Single-robot planning and multi-robot CBS coordination
+        
+        Args:
+            context: Environment/task information
+            hard_conds: Start/goal constraints {0: start_pos, -1: goal_pos}
+            n_samples: Number of candidate trajectories to generate
+            horizon: Trajectory length (number of waypoints)
+            return_chain: Whether to return intermediate steps (for debugging)
+            sampling_method: ODE integration method
+        
+        Returns:
+            Generated trajectories [n_samples, horizon, state_dim]
+        """
+        
+        with torch.no_grad():  # Disable gradients for faster inference
             trajectories = self.sample_trajectory(
                 context=context,
                 hard_conds=hard_conds,
@@ -279,7 +443,7 @@ class FlowMatchingModel(nn.Module, ABC):
             )
         
         if return_chain:
-            return [trajectories]  # For compatibility
+            return [trajectories]  # For compatibility with some interfaces
         else:
             return trajectories
 
@@ -290,16 +454,31 @@ class FlowMatchingModel(nn.Module, ABC):
                            hard_conds=None,
                            n_samples=None,
                            return_chain=False):
-        """Run local inference starting from seed trajectory"""
+        """
+        Refine existing trajectories using local optimization.
+        
+        Used in: Multi-robot planning when CBS finds conflicts and needs trajectory refinement
+        
+        Args:
+            seed_trajectory_b: Starting trajectory to refine [batch, horizon, state_dim]
+            context: Environment/task context
+            n_denoising_steps: Number of refinement steps (fewer than full generation)
+            hard_conds: Constraints to maintain during refinement
+            n_samples: Number of refined trajectories (defaults to batch size)
+            return_chain: Whether to return intermediate steps
+        
+        Returns:
+            Refined trajectories [batch, horizon, state_dim]
+        """
         
         if n_samples is None:
             n_samples = seed_trajectory_b.shape[0]
         
-        # Add noise to seed trajectory
+        # Add small amount of noise to seed trajectory
         noise_level = 0.1
         x = seed_trajectory_b + noise_level * torch.randn_like(seed_trajectory_b)
         
-        # Denoise using fewer steps
+        # Use fewer integration steps for local refinement
         dt = 1.0 / n_denoising_steps
         
         for i in range(n_denoising_steps):
@@ -313,10 +492,10 @@ class FlowMatchingModel(nn.Module, ABC):
             if self.use_guidance and self.guide_manager is not None:
                 v_pred = self._apply_guidance(x, v_pred, t_current)
             
-            # Euler step
+            # Integration step
             x = x + dt * v_pred
             
-            # Apply hard conditioning
+            # Maintain hard constraints
             if hard_conds is not None:
                 for t_cond, value in hard_conds.items():
                     if t_cond == -1:
@@ -330,61 +509,106 @@ class FlowMatchingModel(nn.Module, ABC):
             return x
 
     def loss(self, input_dict, dataset):
-        """Compute flow matching loss"""
+        """
+        Compute training loss for flow matching.
         
-        # Extract trajectories and context
+        Used in: Training loop to optimize the neural network
+        
+        Args:
+            input_dict: Batch data with 'traj_normalized' and context
+            dataset: Dataset object with environment/task information
+        
+        Returns:
+            Scalar loss value for backpropagation
+        """
+        
+        # Extract trajectory data and context
         traj_normalized = input_dict['traj_normalized']
         context = build_context(self, dataset, input_dict)
         
-        # Dispatch to appropriate loss function
+        # Choose loss function based on training configuration
         if self.loss_type == 'flow_matching':
-            return self.compute_flow_matching_loss(traj_normalized, context)
+            loss = self.compute_flow_matching_loss(traj_normalized, context)
         elif self.loss_type == 'optimal_transport':
-            return self.compute_optimal_transport_loss(traj_normalized, context, input_dict.get('hard_conds'))
+            loss = self.compute_optimal_transport_loss(traj_normalized, context, input_dict.get('hard_conds'))
         elif self.loss_type == 'conditional_flow_matching':
-            return self.compute_conditional_flow_matching_loss(traj_normalized, context, input_dict.get('hard_conds'))
+            loss = self.compute_conditional_flow_matching_loss(traj_normalized, context, input_dict.get('hard_conds'))
         elif self.loss_type == 'rectified_flow':
-            return self.compute_rectified_flow_loss(traj_normalized, context)
+            loss = self.compute_rectified_flow_loss(traj_normalized, context)
         else:
             raise ValueError(f"Unknown loss type: {self.loss_type}")
+        
+        # Return loss and info dict (as expected by loss wrapper)
+        info = {
+            'loss_type': self.loss_type,
+            'loss_value': loss.item() if hasattr(loss, 'item') else float(loss)
+        }
+        
+        return loss, info
 
     def compute_flow_matching_loss(self, x_1, context=None):
-        """Compute standard flow matching loss"""
+        """
+        Standard flow matching loss (learns to match vector field).
+        
+        Used in: Basic training to learn trajectory generation
+        
+        Args:
+            x_1: Target trajectories from dataset [batch, horizon, state_dim]
+            context: Environment/task context
+        
+        Returns:
+            MSE loss between predicted and true vector field
+        """
         batch_size = x_1.shape[0]
         device = x_1.device
         
-        # Sample random time
+        # Sample random time points for training
         t = torch.rand(batch_size, device=device)
         
-        # Sample noise
+        # Sample noise (starting point of flow)
         x_0 = torch.randn_like(x_1)
         
-        # Interpolate between noise and data
+        # LINEAR INTERPOLATION: Core of flow matching - interpolate between noise and data
+        # At t=0: x_t = x_0 (pure noise), At t=1: x_t = x_1 (real data)
         x_t = (1 - t.view(-1, 1, 1)) * x_0 + t.view(-1, 1, 1) * x_1
         
-        # True vector field (derivative of interpolation)
+        # True vector field (derivative of linear interpolation)
+        # This is the direction we want to learn: from noise to data
         u_t = x_1 - x_0
         
-        # Predicted vector field
+        # Neural network prediction
         v_pred = self.predict_vector_field(x_t, t, context=context)
         
-        # MSE loss
+        # Mean squared error loss
         loss = torch.mean((v_pred - u_t) ** 2)
         
         return loss
 
     def compute_optimal_transport_loss(self, x_1, context=None, hard_conds=None):
-        """Compute optimal transport flow matching loss"""
+        """
+        Optimal transport flow matching loss (learns straight-line paths).
+        
+        Used in: Training for more direct, efficient trajectories
+        
+        Args:
+            x_1: Target trajectories [batch, horizon, state_dim]
+            context: Environment/task context
+            hard_conds: Hard constraints to respect during training
+        
+        Returns:
+            Loss that encourages straight-line optimal transport paths
+        """
         batch_size = x_1.shape[0]
         device = x_1.device
         
         # Sample random time
         t = torch.rand(batch_size, device=device)
         
-        # Sample noise from standard normal
+        # Sample noise from standard normal distribution
         x_0 = torch.randn_like(x_1)
         
-        # Linear interpolation (optimal transport path)
+        # LINEAR INTERPOLATION: Optimal transport path (straight line from noise to data)
+        # This enforces the most direct path between distributions
         x_t = (1 - t.view(-1, 1, 1)) * x_0 + t.view(-1, 1, 1) * x_1
         
         # Apply hard conditioning if available
@@ -400,7 +624,7 @@ class FlowMatchingModel(nn.Module, ABC):
                         value = value.expand(batch_size, -1)
                     x_t[:, t_cond] = value
         
-        # True vector field (constant velocity)
+        # True vector field (constant velocity along straight line)
         u_t = x_1 - x_0
         
         # Predicted vector field
@@ -412,23 +636,46 @@ class FlowMatchingModel(nn.Module, ABC):
         return loss
 
     def compute_conditional_flow_matching_loss(self, x_1, context=None, hard_conds=None):
-        """Compute conditional flow matching loss"""
+        """
+        Conditional flow matching loss (same as optimal transport).
+        
+        Used in: Training with boundary conditions (start/goal constraints)
+        
+        Args:
+            x_1: Target trajectories [batch, horizon, state_dim]
+            context: Environment/task context
+            hard_conds: Boundary conditions to enforce
+        
+        Returns:
+            Loss for conditional flow matching
+        """
         return self.compute_optimal_transport_loss(x_1, context, hard_conds)
 
     def compute_rectified_flow_loss(self, x_1, context=None):
-        """Compute rectified flow loss for straighter paths"""
+        """
+        Rectified flow loss (encourages straighter paths).
+        
+        Used in: Advanced training to learn more direct trajectories
+        
+        Args:
+            x_1: Target trajectories [batch, horizon, state_dim]
+            context: Environment/task context
+        
+        Returns:
+            Loss with regularization for straight paths
+        """
         batch_size = x_1.shape[0]
         device = x_1.device
         
         # Sample random time
         t = torch.rand(batch_size, device=device)
         
-        # Use previous model's output as x_0 for rectification
+        # Use noise as starting point (could use previous model's output for true rectification)
         with torch.no_grad():
             x_0 = torch.randn_like(x_1)
-            # Could use previous model's sample here for true rectified flow
         
-        # Linear interpolation
+        # LINEAR INTERPOLATION: Rectified flow path (learning straighter trajectories)
+        # Goal is to make the flow as straight as possible
         x_t = (1 - t.view(-1, 1, 1)) * x_0 + t.view(-1, 1, 1) * x_1
         
         # Rectified vector field (straight line)
@@ -437,12 +684,13 @@ class FlowMatchingModel(nn.Module, ABC):
         # Predicted vector field
         v_pred = self.predict_vector_field(x_t, t, context=context)
         
-        # MSE loss with regularization for straight paths
+        # MSE loss
         mse_loss = torch.mean((v_pred - u_t) ** 2)
         
         # Regularization term to encourage straight paths
         straightness_reg = torch.mean(torch.var(v_pred, dim=1))
         
+        # Combined loss
         loss = mse_loss + 0.1 * straightness_reg
         
         return loss 

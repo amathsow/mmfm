@@ -3,7 +3,7 @@ dataset_subdir: EnvEmpty2D-RobotPlanarDisk
 debug: false
 device: cuda
 ema_decay: 0.995
-git_hash: cecf4a651f532f88bf5ac790dada9537de3e4e98
+git_hash: d6d3989a2e130f4867e5e8cfc2912545fa8e0ccb
 git_url: git@github.com:amathsow/mmfm.git
 include_velocity: true
 loss_class: FlowMatchingLoss
@@ -13,7 +13,6 @@ model_class: FlowMatchingModel
 n_flow_steps: 25
 num_train_steps: 500000
 results_dir: logs/42
-scheduler_type: cosine
 seed: 42
 sigma_min: 0.0001
 step_start_ema: 1000
@@ -23,10 +22,7 @@ summary_class: SummaryTrajectoryGeneration
 unet_dim_mults_option: 0
 unet_input_dim: 32
 update_ema_every: 10
-use_amp: false
-use_corrected_loss: true
 use_ema: true
-use_scheduler: false
 wandb_entity: null
 wandb_mode: online
 wandb_project: mmf

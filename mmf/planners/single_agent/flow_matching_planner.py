@@ -12,6 +12,7 @@ from mmd.common.experiences import PathExperience, PathBatchExperience
 from mmf.trainer.train_loaders import get_model
 from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
 from mmf.models.flow_matching.flow_matching_guides import create_default_guide_manager
+from mmf.models.flow_matching.flow_matching_guides import FlowMatchingConstraintGuide
 
 from torch_robotics.torch_utils.torch_utils import get_torch_device, freeze_torch_model_params
 from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_length, compute_variance_waypoints
@@ -33,6 +34,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                  n_guide_steps: int = 1,                  
                  guide_scale: float = 5,                
                  start_guide_fraction: float = 0.8,      
+                 sampling_method: str = 'rkf45',
                  # Environment and robot
                  env=None,
                  robot=None,
@@ -62,6 +64,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         self.n_guide_steps = n_guide_steps
         self.guide_scale = guide_scale
         self.start_guide_fraction = start_guide_fraction
+        self.default_sampling_method = sampling_method
         
         # Environment and robot
         self.env = env
@@ -124,13 +127,13 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         model = get_model(
             model_class='FlowMatchingModel',
             tensor_args=self.tensor_args,
-            n_flow_steps=self.n_flow_steps,
+            n_flow_steps=config.get('n_flow_steps', self.n_flow_steps),  # Use training config first
             sigma_min=config.get('sigma_min', 1e-4),
             loss_type=config.get('loss_type', 'flow_matching'),
             state_dim=config.get('state_dim', 4),
             n_support_points=config.get('n_support_points', 64),
             unet_input_dim=config.get('unet_input_dim', 32),
-            dim_mults_option=config.get('unet_dim_mults_option', 1),
+            dim_mults_option=config.get('unet_dim_mults_option', 0),  # Fix: use 0 as default, not 1
             use_guidance=self.use_guidance,
             guide_scale=self.guide_scale,
             start_guide_fraction=self.start_guide_fraction,
@@ -187,7 +190,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             from mmf.datasets.mmd_trajectories import TrajectoryDataset
             dataset = TrajectoryDataset(
                 dataset_subdir=dataset_subdir,
-                include_velocity=False,
+                include_velocity=True,  # FIXED: Must match training config (was False)
                 normalizer='LimitsNormalizer',
                 use_extra_objects=True,
                 obstacle_cutoff_margin=0.05,
@@ -232,6 +235,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
     def plan(self, 
              start_state: torch.Tensor,
              goal_state: torch.Tensor,
+             constraints_l=None,
              **kwargs) -> PlannerOutput:
         """Plan a trajectory from start to goal state"""
         
@@ -262,6 +266,17 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                     guide.goal_state = goal_state
                 if hasattr(guide, 'start_state'):
                     guide.start_state = start_state
+            # Inject CBS/ECBS constraints as an additional guide for this call
+            if constraints_l:
+                # Remove previous constraint guides to avoid accumulation
+                self.model.guide_manager.guides = [g for g in self.model.guide_manager.guides if not isinstance(g, FlowMatchingConstraintGuide)]
+                constraint_guide = FlowMatchingConstraintGuide(
+                    constraints_l=constraints_l,
+                    hard_scale=getattr(kwargs, 'weight_grad_cost_constraints', 1.0),
+                    soft_scale=getattr(kwargs, 'weight_grad_cost_soft_constraints', 0.5),
+                    tensor_args=self.tensor_args
+                )
+                self.model.guide_manager.add_guide(constraint_guide)
         
         # Generate trajectories
         with torch.no_grad():
@@ -271,15 +286,16 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                 n_samples=kwargs.get('n_samples', self.n_samples),
                 horizon=horizon,
                 return_chain=False,
-                sampling_method=kwargs.get('sampling_method', 'euler')
+                sampling_method=kwargs.get('sampling_method', self.default_sampling_method)
             )
         
-        return self._evaluate_trajectories(trajectories, start_state, goal_state)
+        return self._evaluate_trajectories(trajectories, start_state, goal_state, constraints_l=constraints_l)
 
     def plan_with_experience(self, 
                            start_state: torch.Tensor,
                            goal_state: torch.Tensor,
                            experience: PathBatchExperience,
+                           constraints_l=None,
                            **kwargs) -> PlannerOutput:
         """Plan trajectory using previous experience"""
         
@@ -310,19 +326,32 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                     guide.goal_state = goal_state
                 if hasattr(guide, 'start_state'):
                     guide.start_state = start_state
+            if constraints_l:
+                self.model.guide_manager.guides = [g for g in self.model.guide_manager.guides if not isinstance(g, FlowMatchingConstraintGuide)]
+                constraint_guide = FlowMatchingConstraintGuide(
+                    constraints_l=constraints_l,
+                    hard_scale=getattr(kwargs, 'weight_grad_cost_constraints', 1.0),
+                    soft_scale=getattr(kwargs, 'weight_grad_cost_soft_constraints', 0.5),
+                    tensor_args=self.tensor_args
+                )
+                self.model.guide_manager.add_guide(constraint_guide)
         
         # Refine trajectories using local inference
         with torch.no_grad():
+            # Default to a very short local refinement like MMD (warm start)
+            n_denoising_steps = kwargs.get('n_denoising_steps', 3)
+            if self.debug:
+                print(f"Using warm start path in FlowMatching local_inference. Steps [{n_denoising_steps}] ")
             trajectories = self.model.run_local_inference(
                 seed_trajectory_b=experience.path_b,
                 context=context,
-                n_denoising_steps=kwargs.get('n_denoising_steps', self.n_local_inference_denoising_steps),
+                n_denoising_steps=n_denoising_steps,
                 hard_conds=hard_conds,
                 n_samples=experience.path_b.shape[0],
                 return_chain=False
             )
         
-        return self._evaluate_trajectories(trajectories, start_state, goal_state)
+        return self._evaluate_trajectories(trajectories, start_state, goal_state, constraints_l=constraints_l)
 
     def _build_context(self):
         """Build context for model inference"""
@@ -364,7 +393,8 @@ class FlowMatchingPlanner(SingleAgentPlanner):
     def _evaluate_trajectories(self, 
                              trajectories: torch.Tensor,
                              start_state: torch.Tensor,
-                             goal_state: torch.Tensor) -> PlannerOutput:
+                             goal_state: torch.Tensor,
+                             constraints_l=None) -> PlannerOutput:
         """Evaluate generated trajectories"""
         
         # For multi-agent compatibility, assume all trajectories are collision-free
@@ -377,13 +407,38 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         if trajectories is not None and len(trajectories) > 0:
             cost_smoothness = compute_smoothness(trajectories, self.robot)
             cost_path_length = compute_path_length(trajectories, self.robot)
+            # Constraint penalty to discourage violating soft constraints
+            constraint_penalty = torch.zeros_like(cost_path_length)
+            if constraints_l:
+                pos_b = trajectories[:, :, :2]  # (B, H, 2)
+                for c in constraints_l:
+                    try:
+                        q_l = getattr(c, 'q_l', [])
+                        t_range_l = getattr(c, 't_range_l', [])
+                        radius_l = getattr(c, 'radius_l', None)
+                        for idx, q in enumerate(q_l):
+                            tr = t_range_l[idx] if idx < len(t_range_l) else t_range_l[-1]
+                            r = (radius_l[idx] if (radius_l is not None and idx < len(radius_l)) else 2.0 * getattr(__import__('mmd').config.mmd_params.MMDParams, 'robot_planar_disk_radius', 0.1))
+                            t_from, t_to = int(tr[0]), int(tr[1])
+                            t_from = max(0, t_from)
+                            t_to = min(pos_b.shape[1], t_to)
+                            if t_from >= t_to:
+                                continue
+                            # Distances for the time slice
+                            diff = pos_b[:, t_from:t_to, :] - q.to(**self.tensor_args).unsqueeze(0).unsqueeze(1)
+                            dist = torch.norm(diff + 1e-9, dim=-1)  # (B, t_len)
+                            viol = torch.clamp(r - dist, min=0.0)  # (B, t_len)
+                            # Accumulate penalty (sum over time slice)
+                            constraint_penalty += viol.sum(dim=-1)
+                    except Exception:
+                        continue
             
             if self.debug:
                 print(f'Smoothness: {cost_smoothness.mean():.4f} ± {cost_smoothness.std():.4f}')
                 print(f'Path length: {cost_path_length.mean():.4f} ± {cost_path_length.std():.4f}')
 
             # Find best trajectory
-            cost_all = cost_path_length + cost_smoothness
+            cost_all = cost_path_length + cost_smoothness + constraint_penalty
             idx_best_traj = torch.argmin(cost_all).item()
             cost_best_traj = torch.min(cost_all).item()
             
@@ -458,9 +513,9 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                  **kwargs) -> PlannerOutput:
         """Interface compatible with other planners"""
         if experience is None:
-            return self.plan(start_state_pos, goal_state_pos, **kwargs)
+            return self.plan(start_state_pos, goal_state_pos, constraints_l=constraints_l, **kwargs)
         else:
-            return self.plan_with_experience(start_state_pos, goal_state_pos, experience, **kwargs)
+            return self.plan_with_experience(start_state_pos, goal_state_pos, experience, constraints_l=constraints_l, **kwargs)
 
 
 class FlowMatchingEnsemble(FlowMatchingPlanner):

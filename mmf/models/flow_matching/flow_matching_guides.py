@@ -7,6 +7,8 @@ import torch.nn as nn
 from abc import ABC
 from torch_robotics.torch_planning_objectives.fields.distance_fields import interpolate_points_v1
 from torch_robotics.torch_utils.torch_utils import to_torch
+from mmd.common.constraints import MultiPointConstraint
+from mmd.config import MMDParams as params
 
 
 class FlowMatchingGuideBase(nn.Module, ABC):
@@ -152,16 +154,19 @@ def create_default_guide_manager(env=None, robot=None, goal_state=None, tensor_a
     
     # Collision avoidance guide
     if env is not None:
+        # Map to MMD weight parameter
+        collision_scale = getattr(params, 'weight_grad_cost_collision', 1e-2)
         collision_guide = FlowMatchingCollisionAvoidanceGuide(
             env=env,
-            scale=1e-2,
+            scale=collision_scale,
             tensor_args=tensor_args
         )
         guides.append(collision_guide)
     
     # Smoothness guide
+    smoothness_scale = getattr(params, 'weight_grad_cost_smoothness', 1e-4)
     smoothness_guide = FlowMatchingSmoothnessGuide(
-        scale=1e-4,
+        scale=smoothness_scale,
         tensor_args=tensor_args
     )
     guides.append(smoothness_guide)
@@ -176,3 +181,83 @@ def create_default_guide_manager(env=None, robot=None, goal_state=None, tensor_a
         guides.append(goal_guide)
     
     return FlowMatchingGuideManager(guides=guides) 
+
+
+class FlowMatchingConstraintGuide(FlowMatchingGuideBase):
+    """
+    Repulsive guidance derived from CBS/ECBS constraints.
+
+    Supports MultiPointConstraint by pushing states away from specified points
+    within provided time ranges. Assumes constraints are in the agent's local time.
+    """
+
+    def __init__(self, constraints_l=None, default_radius=None, scale=2e-1, hard_scale=None, soft_scale=None, tensor_args=None):
+        super().__init__(scale=scale, tensor_args=tensor_args)
+        # Use twice the robot disk radius to match rr-collision threshold
+        default_r = 2.0 * getattr(params, 'robot_planar_disk_radius', 0.1)
+        self.default_radius = default_radius if default_radius is not None else default_r
+        # Scales for hard/soft constraints. Fallback to global scale if not provided
+        self.hard_scale = hard_scale if hard_scale is not None else scale
+        self.soft_scale = soft_scale if soft_scale is not None else scale
+        # Preprocess constraints into a per-timestep structure
+        self.constraints_per_t = None
+        if constraints_l:
+            self._build_constraints_per_t(constraints_l)
+
+    def _build_constraints_per_t(self, constraints_l):
+        per_t = {}
+        for c in constraints_l:
+            if isinstance(c, MultiPointConstraint):
+                q_l = c.q_l
+                t_range_l = c.t_range_l
+                radius_l = getattr(c, 'radius_l', None)
+                is_soft = getattr(c, 'is_soft', False)
+                scale = self.soft_scale if is_soft else self.hard_scale
+                for idx, q in enumerate(q_l):
+                    r = self.default_radius
+                    if radius_l is not None and idx < len(radius_l):
+                        r = radius_l[idx]
+                    # Apply for all integer timesteps in range
+                    tr = t_range_l[idx] if idx < len(t_range_l) else t_range_l[-1]
+                    t_from, t_to = tr
+                    for t in range(int(t_from), int(t_to)):
+                        if t not in per_t:
+                            per_t[t] = []
+                        per_t[t].append((q.detach().to(**self.tensor_args), float(r), float(scale)))
+        self.constraints_per_t = per_t
+
+    def forward(self, x):
+        """
+        x: (B, H, state_dim)
+        Returns repulsive gradients shaped like x.
+        """
+        if not self.constraints_per_t:
+            return torch.zeros_like(x)
+
+        B, H, D = x.shape
+        grads = torch.zeros_like(x)
+        # Only positions matter
+        x_pos = x[..., :2]
+
+        for t, constraints in self.constraints_per_t.items():
+            if t < 0 or t >= H:
+                continue
+            if not constraints:
+                continue
+            # Aggregate repulsion from all points at this timestep
+            # grads_pos shape (B, 2)
+            grad_pos_t = torch.zeros((B, 2), **self.tensor_args)
+            x_t = x_pos[:, t, :]  # (B, 2)
+            for (q, r, scale) in constraints:
+                diff = x_t - q.unsqueeze(0)  # (B, 2)
+                dist = torch.norm(diff + 1e-9, dim=-1, keepdim=True)  # (B,1)
+                # Only active within radius r
+                mask = (dist < r).float()
+                # Repulsive direction scaled by (r - dist)
+                direction = diff / (dist + 1e-6)
+                strength = torch.clamp(r - dist, min=0.0)
+                grad_pos_t = grad_pos_t + scale * (mask * strength * direction.squeeze(-1))
+            # No extra global scale here; per-constraint scales already applied
+            grads[:, t, :2] = grad_pos_t
+
+        return grads 

@@ -64,7 +64,7 @@ class PrioritizedPlanning:
         self.start_state_pos_l = start_l
         self.goal_state_pos_l = goal_l
         if start_time_l is None:
-            start_time_l = [0] * self.num_agents
+            self.start_time_l = [0] * self.num_agents
         else:
             self.start_time_l = start_time_l
         # Keep a reference robot for collision checking in a group of robots.
@@ -200,7 +200,8 @@ class PrioritizedPlanning:
             else:
                 success_status = TrialSuccessStatus.SUCCESS
 
-        return best_path_l, root.get_metrics()
+        # Align return signature with CBS: (paths, num_ct_expansions, success_status, num_conflicts)
+        return best_path_l, 0, success_status, len(conflict_l)
 
     def create_soft_constraints_from_other_agents_paths(self, state: SearchState, agent_id: int) -> List[MultiPointConstraint]:
         """

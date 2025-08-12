@@ -1121,7 +1121,7 @@ if __name__ == "__main__":
     
     # Configuration
     num_problems = 5
-    environments = ["EnvEmptyNoWait2D"]  # Pure algorithm comparison: MMF vs MMD (no guidance)
+    environments = ["EnvEmpty2D"]  # Pure algorithm comparison: MMF vs MMD (no guidance)
     mmd_planner_classes = ["MPD"]
     mmf_planner_classes = ["FlowMatchingPlanner"]  # Single planner for fair comparison
     

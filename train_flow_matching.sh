@@ -65,7 +65,7 @@ export PYTHONPATH="${PYTHONPATH}:$(pwd)"
 export HDF5_USE_FILE_LOCKING=FALSE
 
 # Set dataset
-DATASET_SUBDIR="EnvEmptyNoWait2D-RobotPlanarDisk"
+DATASET_SUBDIR="EnvHighways2D-RobotPlanarDisk"
 
 echo "Training Optimal Transport Flow Matching model on $DATASET_SUBDIR dataset..."
 

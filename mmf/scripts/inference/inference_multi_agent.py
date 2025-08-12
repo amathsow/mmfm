@@ -53,7 +53,7 @@ from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_l
 from torch_robotics.trajectory.utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
-from mmf.planners.multi_agent import CBS, PrioritizedPlanning
+from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT
 from mmf.planners.single_agent import FlowMatchingPlanner, FlowMatchingEnsemble
 from mmd.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
 from mmd.common.conflicts import VertexConflict, PointConflict, EdgeConflict
@@ -86,11 +86,11 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     low_level_planner_model_args = {
         'planner_alg': 'flow_matching',
         'n_samples': params.n_samples,
-        'n_flow_steps': 25,  # Flow matching steps (equivalent to denoising steps)
-        'use_guidance': False,  # Disable guidance for fair comparison
-        'n_guide_steps': 0,
-        'guide_scale': 0.0,
-        'start_guide_fraction': 0.0,
+        'n_flow_steps': 25,
+        'use_guidance': True,
+        'n_guide_steps': 1,
+        'guide_scale': 5.0,
+        'start_guide_fraction': 0.8,
         'sampling_method': 'rkf45',  # Use efficient ODE solver
         'trajectory_duration': params.trajectory_duration,
         'device': params.device,
@@ -113,6 +113,8 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     results_dir = get_result_dir_from_trial_config(test_config, test_config.time_str, test_config.trial_number)
     os.makedirs(results_dir, exist_ok=True)
     num_agents = test_config.num_agents
+
+    
 
     # ============================
     # Get planning problem.
@@ -173,7 +175,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
     if test_config.single_agent_planner_class == "FlowMatching":
         # Find the model directory for this environment
-        model_env_name = reference_agent_model_ids[0]
+        model_env_name = reference_agent_model_ids[0].split('-')[0]
         model_dir = None
         # Look for trained models
         if os.path.exists(TRAINED_MODELS_DIR):
@@ -181,24 +183,6 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
                 if model_env_name in subdir:
                     model_dir = os.path.join(TRAINED_MODELS_DIR, subdir)
                     break
-        
-        if model_dir is None:
-            # Fallback to logs directory
-            logs_dir = 'logs'
-            if os.path.exists(logs_dir):
-                for subdir in os.listdir(logs_dir):
-                    subdir_path = os.path.join(logs_dir, subdir)
-                    if os.path.isdir(subdir_path):
-                        args_file = os.path.join(subdir_path, 'args.yaml')
-                        if os.path.exists(args_file):
-                            # Check if this model matches our environment
-                            try:
-                                args = load_params_from_yaml(args_file)
-                                if hasattr(args, 'dataset_subdir') and model_env_name in args.dataset_subdir:
-                                    model_dir = subdir_path
-                                    break
-                            except:
-                                continue
         
         if model_dir is None:
             raise ValueError(f"Could not find trained model for environment: {model_env_name}")
@@ -254,7 +238,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         low_level_planner_model_args_i['transforms'] = agent_model_transforms_l[i]
         if test_config.single_agent_planner_class == "FlowMatching":
             # Find the model directory for this agent's environment
-            model_env_name = agent_model_ids_l[i][0]
+            model_env_name = agent_model_ids_l[i][0].split('-')[0]
             model_dir = None
             # Look for trained models
             if os.path.exists(TRAINED_MODELS_DIR):
@@ -263,23 +247,6 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
                         model_dir = os.path.join(TRAINED_MODELS_DIR, subdir)
                         break
             
-            if model_dir is None:
-                # Fallback to logs directory
-                logs_dir = 'logs'
-                if os.path.exists(logs_dir):
-                    for subdir in os.listdir(logs_dir):
-                        subdir_path = os.path.join(logs_dir, subdir)
-                        if os.path.isdir(subdir_path):
-                            args_file = os.path.join(subdir_path, 'args.yaml')
-                            if os.path.exists(args_file):
-                                # Check if this model matches our environment
-                                try:
-                                    args = load_params_from_yaml(args_file)
-                                    if hasattr(args, 'dataset_subdir') and model_env_name in args.dataset_subdir:
-                                        model_dir = subdir_path
-                                        break
-                                except:
-                                    continue
             
             if model_dir is None:
                 raise ValueError(f"Could not find trained model for environment: {model_env_name}")
@@ -296,6 +263,9 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         multi_agent_planner_class = CBS
     elif test_config.multi_agent_planner_class == "PP":
         multi_agent_planner_class = PrioritizedPlanning
+    elif test_config.multi_agent_planner_class == "PIBT":
+        from mmf.planners.multi_agent import PIBT
+        multi_agent_planner_class = PIBT
     else:
         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
     planner = multi_agent_planner_class(low_level_planner_l,
@@ -420,12 +390,12 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 3
+    test_config_single_tile.num_agents = 5
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "CBS"  # Or "ECBS" or "XCBS" or "CBS" or "PP".
+    test_config_single_tile.multi_agent_planner_class = "ECBS"  # Or "ECBS" or "XCBS" or "CBS" or "PP" or "PIBT".
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "FlowMatchingEnsemble"
     test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 3  # 3 minutes.
+    test_config_single_tile.runtime_limit = 60 * 5  # 3 minutes.
     test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
     test_config_single_tile.render_animation = True  # Change the `densify_trajs` call above to create nicer animations.
 
@@ -436,11 +406,12 @@ if __name__ == '__main__':
     # ============================
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
-        # test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
+        # Simply uncomment the environment you want to test:
+        #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
         test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
-        # test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
-        # test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
-        # test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
 
         # Choose starts and goals.
         test_config_single_tile.agent_skeleton_l = [[[0, 0]]] * test_config_single_tile.num_agents
@@ -458,6 +429,7 @@ if __name__ == '__main__':
         # And a final option is to hard-code starts and goals.
         # (torch.tensor([[-0.8, 0], [0.8, -0]], **tensor_args),
         #  torch.tensor([[0.8, -0], [-0.8, 0]], **tensor_args))
+        
         print("Starts:", test_config_single_tile.start_state_pos_l)
         print("Goals:", test_config_single_tile.goal_state_pos_l)
 

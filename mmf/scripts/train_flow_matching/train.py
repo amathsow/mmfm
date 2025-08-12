@@ -43,7 +43,7 @@ os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
 @single_experiment_yaml
 def experiment(
     # Dataset 
-    dataset_subdir: str = 'EnvEmptyNoWait2D-RobotPlanarDisk',
+    dataset_subdir: str = 'EnvHighways2D-RobotPlanarDisk',
     include_velocity: bool = True,
 
     # Flow Matching Model 
