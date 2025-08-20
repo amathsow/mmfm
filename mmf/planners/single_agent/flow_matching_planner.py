@@ -11,8 +11,9 @@ from mmf.planners.single_agent.common import SingleAgentPlanner, PlannerOutput
 from mmd.common.experiences import PathExperience, PathBatchExperience
 from mmf.trainer.train_loaders import get_model
 from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
-from mmf.models.flow_matching.flow_matching_guides import create_default_guide_manager
-from mmf.models.flow_matching.flow_matching_guides import FlowMatchingConstraintGuide
+from mmf.models.flow_matching.flow_matching_guides import create_default_guide_manager, create_ot_guide_manager
+from mmf.models.flow_matching.flow_matching_guides import FlowMatchingConstraintGuide, OTFlowMatchingConstraintGuide
+from mmd.config.mmd_params import MMDParams as params
 
 from torch_robotics.torch_utils.torch_utils import get_torch_device, freeze_torch_model_params
 from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_length, compute_variance_waypoints
@@ -20,6 +21,8 @@ from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_l
 
 class FlowMatchingPlanner(SingleAgentPlanner):
     """Flow Matching Planner for single agent trajectory planning"""
+
+    # Caching disabled to ensure config changes take effect immediately
 
     def __init__(self,
                  model_dir: str,
@@ -33,15 +36,18 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                  use_guidance: bool = False,               
                  n_guide_steps: int = 1,                  
                  guide_scale: float = 5,                
-                 start_guide_fraction: float = 0.8,      
+                 start_guide_fraction: float = 0.9,      
                  sampling_method: str = 'rkf45',
+                 # Guidance scale overrides
+                 collision_guide_scale: float = None,
+                 smoothness_guide_scale: float = None,
+                 goal_guide_scale: float = None,
+                 # Post-guidance refinement steps (FlowMatching-specific)
+                 post_guide_steps: int = 0,
                  # Environment and robot
                  env=None,
                  robot=None,
                  task=None,
-                 # Local inference parameters
-                 n_local_inference_noising_steps: int = 10,
-                 n_local_inference_denoising_steps: int = 20,
                  # Other parameters
                  debug: bool = False,
                  results_dir: str = None,  
@@ -65,23 +71,41 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         self.guide_scale = guide_scale
         self.start_guide_fraction = start_guide_fraction
         self.default_sampling_method = sampling_method
+        self.collision_guide_scale = collision_guide_scale
+        self.smoothness_guide_scale = smoothness_guide_scale
+        self.goal_guide_scale = goal_guide_scale
+        self.post_guide_steps = post_guide_steps
         
         # Environment and robot
         self.env = env
         self.robot = robot
         self.task = task
         
-        # Local inference parameters
-        self.n_local_inference_noising_steps = n_local_inference_noising_steps
-        self.n_local_inference_denoising_steps = n_local_inference_denoising_steps
-        
         self.debug = debug
         
-        # Load model and setup
+        # Load model (no caching)
         self.model = self._load_model()
+
+        # Enforce requested guidance mode regardless of cache state
+        if not self.use_guidance and hasattr(self.model, 'disable_guidance'):
+            self.model.disable_guidance()
+            # Ensure no guides remain attached
+            if hasattr(self.model, 'guide_manager'):
+                self.model.guide_manager = None
+
         if self.robot is None or self.task is None:
+            # Load dataset objects (no caching)
             self._load_dataset_objects()
-        self._setup_guidance_system()
+        # Only setup guidance system when explicitly enabled
+        if self.use_guidance:
+            self._setup_guidance_system()
+            
+            # For OT models, increase guidance scales
+            if self.is_ot_model:
+                if self.collision_guide_scale is None:
+                    self.collision_guide_scale = 10.0
+                if self.guide_scale is None:
+                    self.guide_scale = 8.0
         
         print(f"FlowMatchingPlanner initialized with guidance: {self.model.use_guidance}")
 
@@ -123,6 +147,16 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             print(f"Warning: No config file found at {config_path}, using defaults")
             config = {}
         
+        # Detect if this is an OT model
+        self.is_ot_model = config.get('loss_type', '') == 'optimal_transport'
+        if self.is_ot_model:
+            print("Detected Optimal Transport flow matching model - using OT-specific optimizations")
+            # Adjust parameters for OT
+            if self.n_flow_steps == 25:  # If using default
+                self.n_flow_steps = 15  # OT needs fewer steps
+            if self.n_guide_steps > 2:  # Reduce guidance steps for OT
+                self.n_guide_steps = 1
+        
         # Create model
         model = get_model(
             model_class='FlowMatchingModel',
@@ -138,6 +172,9 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             guide_scale=self.guide_scale,
             start_guide_fraction=self.start_guide_fraction,
         )
+        
+        # Store OT flag on model
+        model.is_ot_model = self.is_ot_model
         
         # Load weights
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
@@ -218,15 +255,30 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             return
         
         try:
-            guide_manager = create_default_guide_manager(
-                env=self.env,
-                robot=self.robot,
-                goal_state=None,
-                tensor_args=self.tensor_args
-            )
+            # Use OT-optimized guides for OT models
+            if self.is_ot_model:
+                guide_manager = create_ot_guide_manager(
+                    env=self.env,
+                    robot=self.robot,
+                    goal_state=None,
+                    tensor_args=self.tensor_args,
+                    collision_scale=self.collision_guide_scale,
+                    smoothness_scale=self.smoothness_guide_scale,
+                    goal_scale=self.goal_guide_scale
+                )
+            else:
+                guide_manager = create_default_guide_manager(
+                    env=self.env,
+                    robot=self.robot,
+                    goal_state=None,
+                    tensor_args=self.tensor_args,
+                    collision_scale=self.collision_guide_scale,
+                    smoothness_scale=self.smoothness_guide_scale,
+                    goal_scale=self.goal_guide_scale
+                )
             
             self.model.set_guide_manager(guide_manager)
-            print(f"Guidance system configured with {len(guide_manager.guides)} guides")
+            print(f"{'OT-optimized' if self.is_ot_model else 'Standard'} guidance system configured with {len(guide_manager.guides)} guides")
             
         except Exception as e:
             print(f"Warning: Could not setup guidance system: {e}")
@@ -260,7 +312,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         context = self._build_context()
         
         # Update guidance system
-        if self.model.use_guidance and self.model.guide_manager is not None:
+        if self.use_guidance and self.model.guide_manager is not None:
             for guide in self.model.guide_manager.guides:
                 if hasattr(guide, 'goal_state'):
                     guide.goal_state = goal_state
@@ -269,13 +321,27 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             # Inject CBS/ECBS constraints as an additional guide for this call
             if constraints_l:
                 # Remove previous constraint guides to avoid accumulation
-                self.model.guide_manager.guides = [g for g in self.model.guide_manager.guides if not isinstance(g, FlowMatchingConstraintGuide)]
-                constraint_guide = FlowMatchingConstraintGuide(
-                    constraints_l=constraints_l,
-                    hard_scale=getattr(kwargs, 'weight_grad_cost_constraints', 1.0),
-                    soft_scale=getattr(kwargs, 'weight_grad_cost_soft_constraints', 0.5),
-                    tensor_args=self.tensor_args
-                )
+                self.model.guide_manager.guides = [g for g in self.model.guide_manager.guides 
+                                                  if not isinstance(g, (FlowMatchingConstraintGuide, OTFlowMatchingConstraintGuide))]
+                
+                # Use OT-specific guide for OT models
+                if self.is_ot_model:
+                    constraint_guide = OTFlowMatchingConstraintGuide(
+                        constraints_l=constraints_l,
+                        hard_scale=kwargs.get('weight_grad_cost_constraints', 0.5),  # Weaker for OT
+                        soft_scale=kwargs.get('weight_grad_cost_soft_constraints', 0.05),  # Much weaker for OT
+                        predictive=True,  # Enable predictive avoidance
+                        tensor_args=self.tensor_args
+                    )
+                    if self.debug:
+                        print(f"Using OT constraint guide with {len(constraints_l)} constraints")
+                else:
+                    constraint_guide = FlowMatchingConstraintGuide(
+                        constraints_l=constraints_l,
+                        hard_scale=kwargs.get('weight_grad_cost_constraints', getattr(params, 'weight_grad_cost_constraints', 1.0)),
+                        soft_scale=kwargs.get('weight_grad_cost_soft_constraints', getattr(params, 'weight_grad_cost_soft_constraints', 0.5)),
+                        tensor_args=self.tensor_args
+                    )
                 self.model.guide_manager.add_guide(constraint_guide)
         
         # Generate trajectories
@@ -288,6 +354,20 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                 return_chain=False,
                 sampling_method=kwargs.get('sampling_method', self.default_sampling_method)
             )
+
+        # Post-flow guide-only refinement (mirror MMD's n_diffusion_steps_without_noise)
+        if self.use_guidance and self.model.guide_manager is not None:
+            n_post = max(0, self.post_guide_steps)
+            if n_post > 0 and trajectories is not None and len(trajectories) > 0:
+                x = trajectories.clone()
+                step_scale = float(self.guide_scale)
+                for _ in range(n_post):
+                    grads = self.model.guide_manager.compute_guidance_gradients(x)
+                    x = x - step_scale * grads
+                    # Re-apply hard constraints (maintain start/goal)
+                    x[:, 0] = hard_conds[0]
+                    x[:, -1] = hard_conds[-1]
+                trajectories = x
         
         return self._evaluate_trajectories(trajectories, start_state, goal_state, constraints_l=constraints_l)
 
@@ -320,20 +400,34 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         context = self._build_context()
         
         # Update guidance system
-        if self.model.use_guidance and self.model.guide_manager is not None:
+        if self.use_guidance and self.model.guide_manager is not None:
             for guide in self.model.guide_manager.guides:
                 if hasattr(guide, 'goal_state'):
                     guide.goal_state = goal_state
                 if hasattr(guide, 'start_state'):
                     guide.start_state = start_state
             if constraints_l:
-                self.model.guide_manager.guides = [g for g in self.model.guide_manager.guides if not isinstance(g, FlowMatchingConstraintGuide)]
-                constraint_guide = FlowMatchingConstraintGuide(
-                    constraints_l=constraints_l,
-                    hard_scale=getattr(kwargs, 'weight_grad_cost_constraints', 1.0),
-                    soft_scale=getattr(kwargs, 'weight_grad_cost_soft_constraints', 0.5),
-                    tensor_args=self.tensor_args
-                )
+                self.model.guide_manager.guides = [g for g in self.model.guide_manager.guides 
+                                                  if not isinstance(g, (FlowMatchingConstraintGuide, OTFlowMatchingConstraintGuide))]
+                
+                # Use OT-specific guide for OT models
+                if self.is_ot_model:
+                    constraint_guide = OTFlowMatchingConstraintGuide(
+                        constraints_l=constraints_l,
+                        hard_scale=kwargs.get('weight_grad_cost_constraints', 0.5),  # Weaker for OT
+                        soft_scale=kwargs.get('weight_grad_cost_soft_constraints', 0.05),  # Much weaker for OT
+                        predictive=True,  # Enable predictive avoidance
+                        tensor_args=self.tensor_args
+                    )
+                    if self.debug:
+                        print(f"Using OT constraint guide for warm-start with {len(constraints_l)} constraints")
+                else:
+                    constraint_guide = FlowMatchingConstraintGuide(
+                        constraints_l=constraints_l,
+                        hard_scale=kwargs.get('weight_grad_cost_constraints', getattr(params, 'weight_grad_cost_constraints', 1.0)),
+                        soft_scale=kwargs.get('weight_grad_cost_soft_constraints', getattr(params, 'weight_grad_cost_soft_constraints', 0.5)),
+                        tensor_args=self.tensor_args
+                    )
                 self.model.guide_manager.add_guide(constraint_guide)
         
         # Refine trajectories using local inference
@@ -351,6 +445,19 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                 return_chain=False
             )
         
+        # Post-flow guide-only refinement for local inference as well
+        if self.use_guidance and self.model.guide_manager is not None:
+            n_post = max(0, self.post_guide_steps)
+            if n_post > 0 and trajectories is not None and len(trajectories) > 0:
+                x = trajectories.clone()
+                step_scale = float(self.guide_scale)
+                for _ in range(n_post):
+                    grads = self.model.guide_manager.compute_guidance_gradients(x)
+                    x = x - step_scale * grads
+                    x[:, 0] = hard_conds[0]
+                    x[:, -1] = hard_conds[-1]
+                trajectories = x
+ 
         return self._evaluate_trajectories(trajectories, start_state, goal_state, constraints_l=constraints_l)
 
     def _build_context(self):

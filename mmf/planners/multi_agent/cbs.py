@@ -123,6 +123,14 @@ class CBS:
         self.low_level_choose_path_from_batch_strategy = params.low_level_choose_path_from_batch_strategy
         # Set the low level planners.
         self.low_level_planner_l = low_level_planner_l
+        
+        # Detect if using OT flow matching
+        self.is_ot_flow = False
+        if hasattr(low_level_planner_l[0], 'is_ot_model'):
+            self.is_ot_flow = low_level_planner_l[0].is_ot_model
+            if self.is_ot_flow:
+                print(CYAN + 'CBS detected OT Flow Matching - using optimized conflict detection' + RESET)
+        
         # Whether to use experience in the low level planner.
         self.is_xcbs = is_xcbs
         self.experience_reuse_strategy = CBSExperienceReuseStrategy.XCBS
@@ -329,9 +337,10 @@ class CBS:
                 state = root
                 break
 
-            # Update the root node.
-            ix_best_traj = planner_output.idx_best_traj
+            # Update the root node. Store the batch of paths for this agent.
             root.path_bl.append(planner_output.trajs_final)
+            # Match MMD: pick planner's best path at root
+            ix_best_traj = planner_output.idx_best_traj
             root.ix_best_path_in_batch_l.append(ix_best_traj)
 
             # Check for runtime limit reached in root creation.
@@ -361,8 +370,9 @@ class CBS:
                 break
 
             # Sort the CT.
-            # Optionally replace the line below with `self.open_l.sort(key=lambda x: x.g)` to optimize for cost.
-            self.open_l.sort(key=lambda x: len(x.conflict_l))
+            # Use conflict count as primary key, path cost as tie-breaker
+            # This ensures we always pick the lowest-cost node when conflicts are equal
+            self.open_l.sort(key=lambda x: (len(x.conflict_l), x.g))
             # Get the first node from the open list.
             state = self.open_l.pop(0)
             # Check if the conflict set is empty.

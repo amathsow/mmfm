@@ -55,14 +55,14 @@ from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
 from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT
 from mmf.planners.single_agent import FlowMatchingPlanner, FlowMatchingEnsemble
-from mmd.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
-from mmd.common.conflicts import VertexConflict, PointConflict, EdgeConflict
-from mmd.common.trajectory_utils import smooth_trajs, densify_trajs
-from mmd.common import compute_collision_intensity, is_multi_agent_start_goal_states_valid, global_pad_paths, \
+from mmf.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
+from mmf.common.conflicts import VertexConflict, PointConflict, EdgeConflict
+from mmf.common.trajectory_utils import smooth_trajs, densify_trajs
+from mmf.common import compute_collision_intensity, is_multi_agent_start_goal_states_valid, global_pad_paths, \
     get_start_goal_pos_circle, get_state_pos_column, get_start_goal_pos_boundary, get_start_goal_pos_random_in_env
-from mmd.common.pretty_print import *
-from mmd.config.mmd_params import MMDParams as params
-from mmd.common.experiments import MultiAgentPlanningSingleTrialConfig, MultiAgentPlanningSingleTrialResult, \
+from mmf.common.pretty_print import *
+from mmf.config.mmf_params import MMFParams as params
+from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig, MultiAgentPlanningSingleTrialResult, \
     get_result_dir_from_trial_config, TrialSuccessStatus
 from torch_robotics.environments import *
 
@@ -79,33 +79,67 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # Start time per agent.
     # ============================
     start_time_l = [i * test_config.stagger_start_time_dt for i in range(test_config.num_agents)]
-
+    
     # ============================
     # Arguments for the high/low level planner.
     # ============================
-    low_level_planner_model_args = {
-        'planner_alg': 'flow_matching',
-        'n_samples': params.n_samples,
-        'n_flow_steps': 25,
-        'use_guidance': True,
-        'n_guide_steps': 1,
-        'guide_scale': 5.0,
-        'start_guide_fraction': 0.8,
-        'sampling_method': 'rkf45',  # Use efficient ODE solver
-        'trajectory_duration': params.trajectory_duration,
-        'device': params.device,
-        'debug': params.debug,
-        'seed': params.seed,
-        'results_dir': params.results_dir,
-        'trained_models_dir': TRAINED_MODELS_DIR,
-    }
+    
+    # Check if we're using an OT model by looking at the training config
+    is_ot_model = False
+    if test_config.single_agent_planner_class == "FlowMatching":
+        # Try to detect OT model from first agent's config
+        model_env_name = test_config.global_model_ids[0][0].split('-')[0]
+        model_dir = None
+        if os.path.exists(TRAINED_MODELS_DIR):
+            for subdir in os.listdir(TRAINED_MODELS_DIR):
+                if model_env_name in subdir:
+                    model_dir = os.path.join(TRAINED_MODELS_DIR, subdir)
+                    break
+        
+        if model_dir and os.path.exists(os.path.join(model_dir, 'args.yaml')):
+            import yaml
+            with open(os.path.join(model_dir, 'args.yaml'), 'r') as f:
+                training_config = yaml.safe_load(f)
+                is_ot_model = training_config.get('loss_type', '') == 'optimal_transport'
+    
+    if is_ot_model:
+        print("Detected OT Flow Matching model - using optimized parameters")
+        # OT-optimized parameters for better CBS scalability
+        low_level_planner_model_args = {
+            'planner_alg': 'flow_matching',
+            'n_samples': params.n_samples,
+            'n_flow_steps': 25,  # Minimal steps for speed
+            'use_guidance': True,
+            'n_guide_steps': params.n_guide_steps,  # Minimal guidance
+            'guide_scale': 1.0,  
+            'start_guide_fraction': params.start_guide_steps_fraction,
+            'sampling_method': 'rkf45',  # Use efficient ODE solvers: rk4, rkf45, euler
+            'weight_grad_cost_collision': params.weight_grad_cost_collision,
+            'weight_grad_cost_smoothness': params.weight_grad_cost_smoothness,
+            'weight_grad_cost_constraints': params.weight_grad_cost_constraints,
+            'weight_grad_cost_soft_constraints': params.weight_grad_cost_soft_constraints,
+            'factor_num_interpolated_points_for_collision': params.factor_num_interpolated_points_for_collision,
+            'trajectory_duration': params.trajectory_duration,
+            'device': params.device,
+            'debug': False,  # Turn off debug for speed
+            'seed': params.seed,
+            'results_dir': params.results_dir,
+            'trained_models_dir': TRAINED_MODELS_DIR,
+            'use_guide_on_extra_objects_only': True,
+            # Very weak CBS constraint weights for scalability
+            'weight_grad_cost_constraints': 0.1,  # Very weak
+            'weight_grad_cost_soft_constraints': 0.01,  # Extremely weak
+        }
+    
     high_level_planner_model_args = {
         'is_xcbs': True if test_config.multi_agent_planner_class in ["XECBS", "XCBS"] else False,
         'is_ecbs': True if test_config.multi_agent_planner_class in ["ECBS", "XECBS"] else False,
         'start_time_l': start_time_l,
         'runtime_limit': test_config.runtime_limit,
         'conflict_type_to_constraint_types': {PointConflict: {MultiPointConstraint}},
+        
     }
+    #params.low_level_choose_path_from_batch_strategy = 'least_collisions'
 
     # ============================
     # Create a results directory.
@@ -264,7 +298,6 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     elif test_config.multi_agent_planner_class == "PP":
         multi_agent_planner_class = PrioritizedPlanning
     elif test_config.multi_agent_planner_class == "PIBT":
-        from mmf.planners.multi_agent import PIBT
         multi_agent_planner_class = PIBT
     else:
         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
@@ -390,9 +423,9 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 5
+    test_config_single_tile.num_agents = 5  # Test with 8 agents
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "ECBS"  # Or "ECBS" or "XCBS" or "CBS" or "PP" or "PIBT".
+    test_config_single_tile.multi_agent_planner_class = "PP"  # Or "ECBS" or "XCBS" or "CBS" or "PP" or "PIBT".
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "FlowMatchingEnsemble"
     test_config_single_tile.stagger_start_time_dt = 0
     test_config_single_tile.runtime_limit = 60 * 5  # 3 minutes.
