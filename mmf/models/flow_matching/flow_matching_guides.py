@@ -187,7 +187,44 @@ def create_default_guide_manager(env=None, robot=None, goal_state=None, tensor_a
         )
         guides.append(goal_guide)
     
-    return FlowMatchingGuideManager(guides=guides) 
+    return FlowMatchingGuideManager(guides=guides)
+
+def create_ot_guide_manager(env=None, robot=None, goal_state=None, tensor_args=None,
+                           collision_scale: float = None,
+                           smoothness_scale: float = None,
+                           goal_scale: float = None):
+    """Create guide manager optimized for multi-agent OT planning"""
+    guides = []
+    
+    # Strong collision avoidance
+    if env is not None:
+        collision_scale = collision_scale if collision_scale is not None else 8.0
+        collision_guide = FlowMatchingCollisionAvoidanceGuide(
+            env=env,
+            scale=collision_scale,
+            tensor_args=tensor_args
+        )
+        guides.append(collision_guide)
+    
+    # Minimal smoothness (OT paths are naturally smooth)
+    if smoothness_scale is not None:
+        smoothness_guide = FlowMatchingSmoothnessGuide(
+            scale=smoothness_scale * 0.1,
+            tensor_args=tensor_args
+        )
+        guides.append(smoothness_guide)
+    
+    # Strong goal attraction
+    if goal_state is not None:
+        goal_scale = goal_scale if goal_scale is not None else 2.0
+        goal_guide = FlowMatchingGoalGuide(
+            goal_state=goal_state,
+            scale=goal_scale,
+            tensor_args=tensor_args
+        )
+        guides.append(goal_guide)
+    
+    return FlowMatchingGuideManager(guides=guides)
 
 
 class FlowMatchingConstraintGuide(FlowMatchingGuideBase):
@@ -275,33 +312,26 @@ class FlowMatchingConstraintGuide(FlowMatchingGuideBase):
 
 class OTFlowMatchingConstraintGuide(FlowMatchingGuideBase):
     """
-    Optimal Transport-aware constraint guidance.
+    Enhanced Optimal Transport-aware constraint guidance for multi-agent planning.
     
-    Key insights:
-    1. OT paths are straight lines, allowing prediction of future violations
-    2. We can compute preventive gradients, not just reactive ones
-    3. Guidance strength adapts based on predicted collision probability
+    Key improvements:
+    1. Stronger predictive collision avoidance
+    2. Adaptive repulsion based on agent density
+    3. Multi-step lookahead for better trajectory shaping
+    4. CBS-optimized constraint handling
     """
     
-    def __init__(self, constraints_l=None, default_radius=None, scale=0.5, 
+    def __init__(self, constraints_l=None, default_radius=None, scale=8.0, 
                  hard_scale=None, soft_scale=None, predictive=True, tensor_args=None):
         super().__init__(scale=scale, tensor_args=tensor_args)
         
-        # Use twice the robot disk radius for safety margin
-        default_r = 2.0 * getattr(params, 'robot_planar_disk_radius', 0.1)
+        # Use larger safety margin
+        default_r = 3.0 * getattr(params, 'robot_planar_disk_radius', 0.1)
         self.default_radius = default_radius if default_radius is not None else default_r
         
-        # OT-specific: weaker base scales since paths are more direct
-        self.hard_scale = hard_scale if hard_scale is not None else scale
-        self.soft_scale = soft_scale if soft_scale is not None else scale * 0.1
-        
-        # Enable predictive guidance for OT paths
-        self.predictive = predictive
-        
-        # Preprocess constraints
-        self.constraints_per_t = None
-        if constraints_l:
-            self._build_constraints_per_t(constraints_l)
+        # Stronger scales for better avoidance
+        self.hard_scale = hard_scale if hard_scale is not None else scale * 2.0
+        self.soft_scale = soft_scale if soft_scale is not None else scale * 0.5
     
     def _build_constraints_per_t(self, constraints_l):
         """Build per-timestep constraint structure"""
@@ -333,59 +363,75 @@ class OTFlowMatchingConstraintGuide(FlowMatchingGuideBase):
         
         self.constraints_per_t = per_t
     
-    def _compute_ot_predictive_gradient(self, x_pos, t, q, r, scale):
+    def _compute_predictive_gradient(self, x_pos, t, q, r, scale):
         """
-        Enhanced predictive gradient computation for OT paths.
-        Leverages OT's straight-line property for multi-step lookahead.
+        Compute predictive gradient with better multi-agent collision avoidance.
         """
         B, H, _ = x_pos.shape
         x_t = x_pos[:, t, :]
         
-        # Current distance
+        # Get current distance
         diff = x_t - q.unsqueeze(0)
         dist = torch.norm(diff + 1e-9, dim=-1, keepdim=True)
         
-        # OT assumption: straight-line paths enable better prediction
         if t > 0 and t < H - 1:
-            # Estimate velocity from OT straight-line property
+            # Estimate velocity using window average
+            vel = torch.zeros_like(x_t)
+            window = min(3, t)
+            
             if t > 0:
-                vel_backward = x_pos[:, t] - x_pos[:, t-1]
-            else:
-                vel_backward = torch.zeros_like(x_t)
+                # Past velocity
+                for i in range(1, window + 1):
+                    vel += (x_pos[:, t] - x_pos[:, t-i]) / i
+                vel = vel / window
             
             if t < H - 1:
-                vel_forward = x_pos[:, t+1] - x_pos[:, t]
-            else:
-                vel_forward = torch.zeros_like(x_t)
+                # Future velocity
+                future_steps = min(3, H - t - 1)
+                for i in range(1, future_steps + 1):
+                    vel += (x_pos[:, t+i] - x_pos[:, t]) / i
+                vel = vel / (window + future_steps)
             
-            vel = (vel_backward + vel_forward) / 2  # Smooth velocity estimate
-            
-            # Multi-step prediction for OT paths
+            # Predict future collisions
             collision_risk = torch.zeros(B, device=x_t.device)
-            max_lookahead = min(5, H - t - 1)
+            max_steps = min(8, H - t - 1)
             
-            for step in range(1, max_lookahead + 1):
+            for step in range(1, max_steps + 1):
+                # Project position forward
                 future_pos = x_t + vel * step
                 future_diff = future_pos - q.unsqueeze(0)
                 future_dist = torch.norm(future_diff + 1e-9, dim=-1)
                 
-                # Exponentially weighted collision risk
-                step_risk = torch.exp(-future_dist / r) * torch.exp(-step * 0.3)
-                collision_risk += step_risk
+                # Compute risk factors
+                dist_factor = torch.exp(-future_dist / (r * 1.5))
+                time_factor = torch.exp(-step * 0.2)
+                step_risk = dist_factor * time_factor
+                collision_risk += step_risk * (1.0 + 0.2 * step)
             
-            # Direction adjustment based on prediction
-            if collision_risk.mean() > 0.1:  # High collision risk
-                # Stronger perpendicular component to avoid future collision
+            # Compute risk and response
+            risk_level = collision_risk.mean()
+            
+            if risk_level > 0.05:  # Early response
+                # Base direction
                 direction = diff / (dist + 1e-6)
-                perpendicular = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
                 
-                # Blend radial and perpendicular components based on risk
-                alpha = torch.clamp(collision_risk.unsqueeze(-1), 0, 1)
-                final_direction = (1 - alpha) * direction.squeeze(-1) + alpha * perpendicular
+                # Add avoidance components
+                perp = torch.stack([-direction[:, 1], direction[:, 0]], dim=-1)
                 
-                return final_direction, collision_risk.mean().item() + 1.0
+                # Risk-based blending
+                alpha = torch.clamp(collision_risk.unsqueeze(-1) * 2.0, 0, 1)
+                
+                # Combine directions
+                final_dir = (
+                    (1 - alpha) * direction.squeeze(-1) + 
+                    alpha * perp
+                )
+                
+                # Scale based on risk
+                risk_mult = 1.0 + risk_level * 2.0
+                return final_dir, risk_mult
             else:
-                # Low risk - gentle radial push
+                # Gentle guidance for low risk
                 direction = (diff / (dist + 1e-6)).squeeze(-1)
                 return direction, 1.0
         
@@ -395,11 +441,11 @@ class OTFlowMatchingConstraintGuide(FlowMatchingGuideBase):
     
     def forward(self, x):
         """
-        CBS-optimized OT constraint gradients with enhanced prediction.
+        Compute guidance gradients with enhanced multi-agent handling.
         """
         if not self.constraints_per_t:
             return torch.zeros_like(x)
-        
+            
         B, H, D = x.shape
         grads = torch.zeros_like(x)
         x_pos = x[..., :2]
@@ -407,76 +453,84 @@ class OTFlowMatchingConstraintGuide(FlowMatchingGuideBase):
         for t, constraints in self.constraints_per_t.items():
             if t < 0 or t >= H:
                 continue
-            
+                
             grad_pos_t = torch.zeros((B, 2), **self.tensor_args)
             x_t = x_pos[:, t, :]
+            
+            # Adaptive scaling based on constraint density
+            density_factor = min(2.0, 1.0 + 0.2 * len(constraints))
             
             for (q, r, scale) in constraints:
                 diff = x_t - q.unsqueeze(0)
                 dist = torch.norm(diff + 1e-9, dim=-1, keepdim=True)
                 
                 if self.predictive:
-                    # Use enhanced predictive gradient for OT
-                    direction, risk_multiplier = self._compute_ot_predictive_gradient(
+                    # Get predictive guidance
+                    direction, risk_mult = self._compute_predictive_gradient(
                         x_pos, t, q, r, scale
                     )
                     
-                    # CBS-optimized: Gaussian falloff for smoother gradients
-                    # This helps CBS find better paths with fewer conflicts
-                    strength = torch.exp(-0.5 * (dist / r)**2) * r
+                    # Adapt radius for density
+                    r_effective = r * (1.0 + 0.2 * density_factor)
                     
-                    # Wider influence radius for better CBS planning
-                    influence_radius = r * 2.0
-                    mask = (dist < influence_radius).float()
+                    # Smooth falloff
+                    strength = torch.exp(-0.3 * (dist / r_effective)**2) * r_effective
+                    
+                    # Wider influence
+                    mask = (dist < r_effective * 2.5).float()
+                    
+                    # Scale up in dense regions
+                    scale_local = scale * density_factor
                     
                 else:
-                    # Non-predictive fallback
+                    # Simple repulsion
                     direction = (diff / (dist + 1e-6)).squeeze(-1)
-                    strength = torch.exp(-dist / r) * r
-                    risk_multiplier = 1.0
-                    influence_radius = r * 1.5
-                    mask = (dist < influence_radius).float()
+                    strength = torch.exp(-0.5 * dist / r) * r
+                    risk_mult = 1.0
+                    mask = (dist < r * 2.0).float()
+                    scale_local = scale
                 
-                # Apply gradient with CBS-optimized scaling
-                grad_component = scale * risk_multiplier * mask * strength * direction
-                grad_pos_t = grad_pos_t + grad_component
+                # Compute gradient
+                grad_pos_t = grad_pos_t + (
+                    scale_local * risk_mult * mask * strength * direction
+                )
             
             grads[:, t, :2] = grad_pos_t
         
         return grads
 
 
-def create_ot_guide_manager(env=None, robot=None, goal_state=None, tensor_args=None,
+    def create_ot_guide_manager(env=None, robot=None, goal_state=None, tensor_args=None,
                            collision_scale: float = None,
                            smoothness_scale: float = None,
                            goal_scale: float = None):
-    """Create OT-optimized guide manager"""
-    guides = []
-    
-    # For OT: much weaker environmental guidance since paths are already optimal
-    if env is not None and collision_scale is not None and collision_scale > 0:
-        collision_guide = FlowMatchingCollisionAvoidanceGuide(
-            env=env,
-            scale=collision_scale * 0.1,  # Much weaker for OT
-            tensor_args=tensor_args
-        )
-        guides.append(collision_guide)
-    
-    # For OT: minimal smoothness guidance (paths are already straight)
-    if smoothness_scale is not None and smoothness_scale > 0:
-        smoothness_guide = FlowMatchingSmoothnessGuide(
-            scale=smoothness_scale * 0.01,  # Very weak for OT
-            tensor_args=tensor_args
-        )
-        guides.append(smoothness_guide)
-    
-    # Goal guide can stay normal
-    if goal_state is not None and goal_scale is not None and goal_scale > 0:
-        goal_guide = FlowMatchingGoalGuide(
-            goal_state=goal_state,
-            scale=goal_scale,
-            tensor_args=tensor_args
-        )
-        guides.append(goal_guide)
-    
-    return FlowMatchingGuideManager(guides=guides) 
+        """Create enhanced OT guide manager for multi-agent planning"""
+        guides = []
+        
+        # Stronger collision avoidance for multi-agent scenarios
+        if env is not None and collision_scale is not None:
+            collision_guide = FlowMatchingCollisionAvoidanceGuide(
+                env=env,
+                scale=collision_scale * 0.5,  # Moderate environment influence
+                tensor_args=tensor_args
+            )
+            guides.append(collision_guide)
+        
+        # Balanced smoothness for natural paths
+        if smoothness_scale is not None:
+            smoothness_guide = FlowMatchingSmoothnessGuide(
+                scale=smoothness_scale * 0.1,  # Light smoothing
+                tensor_args=tensor_args
+            )
+            guides.append(smoothness_guide)
+        
+        # Enhanced goal attraction
+        if goal_state is not None and goal_scale is not None:
+            goal_guide = FlowMatchingGoalGuide(
+                goal_state=goal_state,
+                scale=goal_scale * 1.5,  # Stronger goal attraction
+                tensor_args=tensor_args
+            )
+            guides.append(goal_guide)
+        
+        return FlowMatchingGuideManager(guides=guides)  
