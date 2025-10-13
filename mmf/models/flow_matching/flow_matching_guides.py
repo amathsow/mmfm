@@ -7,8 +7,8 @@ import torch.nn as nn
 from abc import ABC
 from torch_robotics.torch_planning_objectives.fields.distance_fields import interpolate_points_v1
 from torch_robotics.torch_utils.torch_utils import to_torch
-from mmd.common.constraints import MultiPointConstraint
-from mmd.config import MMDParams as params
+from mmf.common.constraints import MultiPointConstraint
+from mmf.config.mmf_params import MMFParams as params
 
 
 class FlowMatchingGuideBase(nn.Module, ABC):
@@ -120,74 +120,188 @@ class FlowMatchingGoalGuide(FlowMatchingGuideBase):
             return torch.zeros_like(x)
 
 
-class FlowMatchingGuideManager:
-    """Manager for multiple flow matching guides"""
+class FlowMatchingGuideManager(nn.Module):
+    """
+    MMD-style guide manager that uses autograd on cost functions.
+    This matches MMD's GuideManagerTrajectoriesWithVelocity architecture.
+    """
     
-    def __init__(self, guides=None):
-        self.guides = guides or []
+    def __init__(self, dataset, cost, robot=None, 
+                 clip_grad=True, clip_grad_rule='norm', 
+                 max_grad_norm=1.0, max_grad_value=0.1,
+                 interpolate_trajectories_for_collision=False,
+                 num_interpolated_points_for_collision=128,
+                 tensor_args=None):
+        super().__init__()
+        self.cost = cost  # CostComposite
+        self.dataset = dataset
+        self.robot = robot
+        
+        self.interpolate_trajectories_for_collision = interpolate_trajectories_for_collision
+        self.num_interpolated_points_for_collision = num_interpolated_points_for_collision
+        
+        self.clip_grad = clip_grad
+        self.clip_grad_rule = clip_grad_rule
+        self.max_grad_norm = max_grad_norm
+        self.max_grad_value = max_grad_value
+        
+        self.tensor_args = tensor_args or {'device': 'cpu', 'dtype': torch.float32}
+        
+        # Extra costs (for constraints added during planning)
+        self.extra_cost_l = []
+        self.extra_costs_grad_weight_l = []
+        
+        # Legacy guides list for compatibility
+        self.guides = []
     
     def add_guide(self, guide):
-        """Add a guide to the manager"""
+        """Add a legacy guide (for compatibility)"""
         self.guides.append(guide)
     
-    def compute_guidance_gradients(self, x, t=None):
-        """Compute combined guidance gradients"""
-        if not self.guides:
-            return torch.zeros_like(x)
+    def add_extra_costs(self, extra_costs, extra_costs_grad_weights):
+        """Add constraint costs (MMD-style)"""
+        self.extra_cost_l.extend(extra_costs)
+        self.extra_costs_grad_weight_l.extend(extra_costs_grad_weights)
+    
+    def reset_extra_costs(self):
+        """Reset constraint costs"""
+        self.extra_cost_l = []
+        self.extra_costs_grad_weight_l = []
+    
+    def forward(self, x_normalized, t=None):
+        """Compute guidance gradients using autograd (MMD-style)"""
+        return self.compute_guidance_gradients(x_normalized, t)
+    
+    def compute_guidance_gradients(self, x_normalized, t=None):
+        """Compute combined guidance gradients using autograd"""
+        x = x_normalized.clone()
         
-        total_guidance = torch.zeros_like(x)
+        with torch.enable_grad():
+            x.requires_grad_(True)
+            
+            # Unnormalize (guides work in unnormalized space)
+            if self.dataset is not None:
+                x = self.dataset.unnormalize_trajectories(x)
+            
+            # Interpolate for better collision checking
+            if self.interpolate_trajectories_for_collision:
+                from torch_robotics.torch_planning_objectives.fields.distance_fields import interpolate_points_v1
+                x_interpolated = interpolate_points_v1(x, num_interpolated_points=self.num_interpolated_points_for_collision)
+            else:
+                x_interpolated = x
+            
+            # Add extra costs temporarily
+            if hasattr(self.cost, 'cost_l'):
+                self.cost.cost_l.extend(self.extra_cost_l)
+                self.cost.weight_cost_l.extend(self.extra_costs_grad_weight_l)
+            
+            # Compute costs and get gradients via autograd
+            cost_l, weight_grad_cost_l = self.cost(x, x_interpolated=x_interpolated, 
+                                                    return_invidual_costs_and_weights=True)
+            
+            # Remove extra costs
+            if hasattr(self.cost, 'cost_l') and len(self.extra_cost_l) > 0:
+                self.cost.cost_l = self.cost.cost_l[:len(cost_l) - len(self.extra_cost_l)]
+                self.cost.weight_cost_l = self.cost.weight_cost_l[:len(weight_grad_cost_l) - len(self.extra_costs_grad_weight_l)]
+            
+            grad = 0
+            for cost, weight_grad_cost in zip(cost_l, weight_grad_cost_l):
+                if torch.is_tensor(cost) and cost.requires_grad:
+                    # Compute gradients via autograd
+                    grad_cost = torch.autograd.grad([cost.sum()], [x], retain_graph=True)[0]
+                    
+                    # Clip gradients
+                    grad_cost_clipped = self.clip_gradient(grad_cost)
+                    
+                    # Zero gradients at start and goal
+                    grad_cost_clipped[..., 0, :] = 0.
+                    grad_cost_clipped[..., -1, :] = 0.
+                    
+                    # Weighted combination
+                    grad += weight_grad_cost * grad_cost_clipped
         
-        for guide in self.guides:
-            try:
-                guidance = guide(x)
-                total_guidance += guidance
-            except Exception as e:
-                # Skip failed guides
-                continue
+        # Gradient ascent (negative for minimization)
+        grad = -1. * grad
         
-        return total_guidance
+        return grad
+    
+    def clip_gradient(self, grad):
+        """Clip gradients"""
+        if not self.clip_grad:
+            return grad
+            
+        if self.clip_grad_rule == 'norm':
+            grad_norm = torch.linalg.norm(grad + 1e-6, dim=-1, keepdims=True)
+            scale_ratio = torch.clip(grad_norm, 0., self.max_grad_norm) / grad_norm
+            return scale_ratio * grad
+        elif self.clip_grad_rule == 'value':
+            return torch.clip(grad, -self.max_grad_value, self.max_grad_value)
+        else:
+            return grad
 
 
-def create_default_guide_manager(env=None, robot=None, goal_state=None, tensor_args=None,
+def create_default_guide_manager(env=None, robot=None, goal_state=None, dataset=None,
+                                 n_support_points=64,
+                                 tensor_args=None,
                                  collision_scale: float = None,
                                  smoothness_scale: float = None,
                                  goal_scale: float = None):
-    """Create a default guide manager with common guides"""
-    guides = []
+    """Create MMD-style guide manager with cost functions"""
+    from mp_baselines.planners.costs.cost_functions import CostCollision, CostComposite
     
-    # Collision avoidance guide
-    if env is not None:
-        # Use provided scale or fallback to global params
+    # Build cost composite (like MMD)
+    cost_l = []
+    weight_cost_l = []
+    
+    # Collision avoidance cost
+    if env is not None and robot is not None:
         if collision_scale is None:
-            collision_scale = getattr(params, 'weight_grad_cost_collision', 1e-2)
-        collision_guide = FlowMatchingCollisionAvoidanceGuide(
-            env=env,
-            scale=collision_scale,
+            collision_scale = getattr(params, 'weight_grad_cost_collision', 2e-2)
+        cost_collision = CostCollision(
+            robot, n_support_points, 
+            field=env, 
+            sigma_coll=1.0,
             tensor_args=tensor_args
         )
-        guides.append(collision_guide)
+        cost_l.append(cost_collision)
+        weight_cost_l.append(collision_scale)
     
-    # Smoothness guide
-    if smoothness_scale is None:
-        smoothness_scale = getattr(params, 'weight_grad_cost_smoothness', 1e-4)
-    smoothness_guide = FlowMatchingSmoothnessGuide(
-        scale=smoothness_scale,
+    # Smoothness cost
+    if robot is not None:
+        if smoothness_scale is None:
+            smoothness_scale = getattr(params, 'weight_grad_cost_smoothness', 8e-2)
+        from mp_baselines.planners.costs.cost_functions import CostGPTrajectory
+        cost_smoothness = CostGPTrajectory(
+            robot, n_support_points,
+            dt=robot.dt,
+            sigma_gp=1.0,
+            tensor_args=tensor_args
+        )
+        cost_l.append(cost_smoothness)
+        weight_cost_l.append(smoothness_scale)
+    
+    # Create composite cost
+    cost_composite = CostComposite(
+        robot, n_support_points,
+        cost_list=cost_l,
+        weights_cost_l=weight_cost_l,
         tensor_args=tensor_args
     )
-    guides.append(smoothness_guide)
     
-    # Goal attraction guide
-    if goal_state is not None:
-        if goal_scale is None:
-            goal_scale = 1e-3
-        goal_guide = FlowMatchingGoalGuide(
-            goal_state=goal_state,
-            scale=goal_scale,
-            tensor_args=tensor_args
-        )
-        guides.append(goal_guide)
+    # Create MMD-style guide manager
+    guide_manager = FlowMatchingGuideManager(
+        dataset=dataset,
+        cost=cost_composite,
+        robot=robot,
+        clip_grad=True,
+        clip_grad_rule='norm',
+        max_grad_norm=1.0,
+        interpolate_trajectories_for_collision=True,
+        num_interpolated_points_for_collision=int(n_support_points * getattr(params, 'factor_num_interpolated_points_for_collision', 1.5)),
+        tensor_args=tensor_args
+    )
     
-    return FlowMatchingGuideManager(guides=guides)
+    return guide_manager
 
 def create_ot_guide_manager(env=None, robot=None, goal_state=None, tensor_args=None,
                            collision_scale: float = None,
@@ -332,6 +446,7 @@ class OTFlowMatchingConstraintGuide(FlowMatchingGuideBase):
         # Stronger scales for better avoidance
         self.hard_scale = hard_scale if hard_scale is not None else scale * 2.0
         self.soft_scale = soft_scale if soft_scale is not None else scale * 0.5
+        self.predictive = predictive
     
     def _build_constraints_per_t(self, constraints_l):
         """Build per-timestep constraint structure"""

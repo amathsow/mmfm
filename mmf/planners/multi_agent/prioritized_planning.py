@@ -1,7 +1,6 @@
 """
-Prioritized Planning (PP) with MMF+PP continuous constraint field integration
-(Updated: adds plan_mmf_pp and a toggle in plan())
-
+Prioritized Planning (PP) with MMF+PP TTC-based collision avoidance
+(Updated: uses vector field priorities and TTC avoidance)
 License: MIT (c) 2024 Yorai Shaoul
 """
 # Standard imports.
@@ -14,7 +13,6 @@ import numpy as np
 from typing import Tuple, List, Optional
 from enum import Enum
 import concurrent.futures
-
 from mmf.common.experiments import TrialSuccessStatus
 # Project imports.
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer, create_fig_and_axes
@@ -27,9 +25,7 @@ from mmf.config.mmf_params import MMFParams as params
 from mmf.planners.multi_agent.cbs import SearchState  # Holding multi-agent paths and constraints information.
 from mmf.planners.single_agent.flow_matching_planner import (
     FlowMatchingPlanner,
-    FlowMatchingPlannerWithConstraints,  # NEW: constraint-aware variant
 )
-
 # Terminal colors
 CYAN = '\033[96m'
 RED = '\033[91m'
@@ -37,10 +33,9 @@ GREEN = '\033[92m'
 YELLOW = '\033[93m'
 RESET = '\033[0m'
 
-
 class PrioritizedPlanning:
     """
-    Prioritized Planning (PP) algorithm with MMF+PP option.
+    Prioritized Planning (PP) algorithm with vector field priorities and TTC-based collision avoidance.
     """
     def __init__(self, low_level_planner_l,
                  start_l: List[torch.Tensor],
@@ -49,7 +44,6 @@ class PrioritizedPlanning:
                  reference_robot=None,
                  reference_task=None,
                  **kwargs):
-
         # Some parameters:
         self.low_level_choose_path_from_batch_strategy = params.low_level_choose_path_from_batch_strategy
         # Set the low level planners.
@@ -58,9 +52,11 @@ class PrioritizedPlanning:
         self.agent_color_l = plt.cm.get_cmap('tab20')(torch.linspace(0, 1, self.num_agents))
         self.start_state_pos_l = start_l
         self.goal_state_pos_l = goal_l
+        
         if start_time_l is None:
-            start_time_l = [0] * self.num_agents
-        self.start_time_l = start_time_l
+            self.start_time_l = [0] * self.num_agents
+        else:
+            self.start_time_l = start_time_l
 
         # Keep a reference robot for collision checking in a group of robots.
         if reference_robot is None:
@@ -89,23 +85,21 @@ class PrioritizedPlanning:
         planner_visualizer = PlanningVisualizer(
             task=self.reference_task,
         )
-
         # Add batch dimension to all paths.
         paths_l = [path.unsqueeze(0) for path in paths_l]
-
         # If animation_duration is None or 0, don't animate and save an image instead.
         if animation_duration is None or animation_duration == 0:
             fig, ax = create_fig_and_axes()
             for agent_id in range(self.num_agents):
                 planner_visualizer.render_robot_trajectories(
-                    fig=fig,
-                    ax=ax,
-                    trajs=paths_l[agent_id],
-                    start_state=self.start_state_pos_l[agent_id],
-                    goal_state=self.goal_state_pos_l[agent_id],
-                    colors=[self.agent_color_l[agent_id]],
-                    show_robot_in_image=show_robot_in_image
-                )
+                        fig=fig,
+                        ax=ax,
+                        trajs=paths_l[agent_id],
+                        start_state=self.start_state_pos_l[agent_id],
+                        goal_state=self.goal_state_pos_l[agent_id],
+                        colors=[self.agent_color_l[agent_id]],
+                        show_robot_in_image=show_robot_in_image
+                    )
             if output_fpath is None:
                 output_fpath = os.path.join(self.results_dir, 'robot-traj.png')
             if not output_fpath.endswith('.png'):
@@ -113,60 +107,76 @@ class PrioritizedPlanning:
             print(f'Saving image to: file://{os.path.abspath(output_fpath)}')
             plt.axis('off')
             plt.savefig(output_fpath, dpi=100, bbox_inches='tight', pad_inches=0)
-            return
 
+            return
+        
         base_file_name = Path(os.path.basename(__file__)).stem
         if output_fpath is None:
             output_fpath = os.path.join(self.results_dir, f'{base_file_name}-robot-traj.gif')
         # Render the paths.
         print(f'Rendering paths and saving to: file://{os.path.abspath(output_fpath)}')
+        
         planner_visualizer.animate_multi_robot_trajectories(
-            trajs_l=paths_l,
-            start_state_l=self.start_state_pos_l,
-            goal_state_l=self.goal_state_pos_l,
-            plot_trajs=plot_trajs,
-            video_filepath=output_fpath,
-            n_frames=max((2, paths_l[0].shape[1])) if n_frames is None else n_frames,
-            anim_time=animation_duration,
-            constraints=constraints_l,
-            colors=self.agent_color_l
-        )
+                trajs_l=paths_l,
+                start_state_l=self.start_state_pos_l,
+                goal_state_l=self.goal_state_pos_l,
+                plot_trajs=plot_trajs,
+                video_filepath=output_fpath,
+                n_frames=max((2, paths_l[0].shape[1])) if n_frames is None else n_frames,
+                anim_time=animation_duration,
+                constraints=constraints_l,
+                colors=self.agent_color_l
+            )
 
+    
     # ---------------------------
     # Classic PP (unchanged API)
     # ---------------------------
-    def plan(self, runtime_limit=1000, use_mmf_pp: bool = True):
+    def plan(self, runtime_limit=1000, **kwargs):
         """
-        Plan a path from start to goal. If use_mmf_pp=True, run continuous MMF+PP,
-        otherwise fall back to classic discrete PP.
+        Plan a path from start to goal using discrete MMF+PP (same approach as MMD+PP).
+        Sequential constraint accumulation: Agent 0 has 0 constraints, Agent 1 has 1 constraint, etc.
         """
-        if use_mmf_pp:
-            return self.plan_mmf_pp(runtime_limit=runtime_limit)
-
         startt = time.time()
         success_status = TrialSuccessStatus.UNKNOWN
-
-        # Empty root node.
+        
+        # Empty root node to store planned paths
         root = SearchState([], [])
+        
+        print(f"Planning {len(self.low_level_planner_l)} agents with discrete MMF+PP approach...")
+        
+        # Plan agents sequentially with increasing constraints
         for i in range(len(self.low_level_planner_l)):
+            # Create constraints from previously planned agents (discrete approach)
             constraint_l = self.create_soft_constraints_from_other_agents_paths(root, agent_id=i)
+            
+            print(f"Planning with {len(constraint_l)} constraints.")
+            
+            # Make constraints hard for priority-based planning
             for c in constraint_l:
-                # Make the constraints hard. This makes their collection act as a priority constraint.
                 c.is_soft = False
-                # Clip to range.
+                # Clip to valid time range
                 c.t_range_l = [(max(0, min(t_range[0], params.horizon - 1)),
-                                min(params.horizon - 1, t_range[1]))
-                               for t_range in c.t_range_l]
-
-            planner_output = self.low_level_planner_l[i](self.start_state_pos_l[i],
-                                                         self.goal_state_pos_l[i],
-                                                         constraints_l=constraint_l)
+                               min(params.horizon - 1, t_range[1]))
+                              for t_range in c.t_range_l]
+            
+            # Plan this agent using Flow Matching with constraints
+            planner_output = self.low_level_planner_l[i](
+                self.start_state_pos_l[i],
+                self.goal_state_pos_l[i],
+                constraints_l=constraint_l,
+                **kwargs  # Pass through additional arguments like guidance parameters
+            )
+            # Check for failure BEFORE updating any state
             if planner_output.trajs_final_free_idxs.shape[0] == 0:
+                print(f"Agent {i} failed to find solution with {len(constraint_l)} constraints")
                 success_status = TrialSuccessStatus.FAIL_NO_SOLUTION
                 break
-
+            
+            # Get best trajectory index
             ix_best_traj = planner_output.idx_best_traj
-            # Update the root node.
+            
+            # Update the root node with trajectories and best index
             root.path_bl.append(planner_output.trajs_final)
             root.ix_best_path_in_batch_l.append(ix_best_traj)
             root.conflict_l = self.get_conflicts(root)
@@ -182,29 +192,32 @@ class PrioritizedPlanning:
                     print(f'Found a path with fewer conflicts: {len(conflict_l)} < {len(root.conflict_l)}')
                     root.ix_best_path_in_batch_l[i] = ix_traj
                     root.conflict_l = conflict_l
-
             # Check if the runtime limit has been reached.
             if time.time() - startt > runtime_limit:
                 print('Runtime limit reached.')
                 success_status = TrialSuccessStatus.FAIL_RUNTIME_LIMIT
                 break
-
         # Extract the best path from the batch.
         best_path_l = [root.path_bl[i][ix_best_path_in_batch].squeeze(0) for i, ix_best_path_in_batch in
                        enumerate(root.ix_best_path_in_batch_l)]
         # Check for conflicts.
         conflict_l = self.get_conflicts(root)
-        print(RED + 'Conflicts root node:', len(conflict_l), RESET)
+        print(f'Conflicts root node: {len(conflict_l)}')
+        
         if success_status == TrialSuccessStatus.UNKNOWN:
             if len(conflict_l) > 0:
                 success_status = TrialSuccessStatus.FAIL_COLLISION_AGENTS
             else:
                 success_status = TrialSuccessStatus.SUCCESS
-
-        # Global pad before returning.
+        
+        # Global pad before returning
         best_path_l = global_pad_paths(best_path_l, self.start_time_l)
-        # Return the best path, the CT nodes expanded (0), success status, and num collisions in output.
+        
+        planning_time = time.time() - startt
+        print(f' Planning times: {planning_time}')
+        
         return best_path_l, 0, success_status, len(conflict_l)
+
 
     def create_soft_constraints_from_other_agents_paths(self, state: SearchState, agent_id: int) -> List[MultiPointConstraint]:
         """
@@ -212,7 +225,6 @@ class PrioritizedPlanning:
         """
         if len(state.path_bl) == 0:
             return []
-
         agent_constraint_l = []  # The output list of soft constraints.
         q_l = []
         t_range_l = []
@@ -230,212 +242,71 @@ class PrioritizedPlanning:
                         T_agent = len(best_path_other_agent) - 1
                     else:
                         T_agent = len(state.path_bl[agent_id][0]) - 1
-
                     if 1 <= t_agent <= T_agent:
                         q_l.append(best_path_pos_other_agent[t_other_agent])
                         t_range_l.append((t_agent, t_agent + 1))
-                        # Use continuous guidance field radius: larger for smooth repulsion
-                        robot_radius = getattr(params, 'robot_planar_disk_radius', 0.05)
-                        collision_radius = 2 * robot_radius  # r_i + r_j
-                        guidance_radius = collision_radius * 2.0
-                        radius_l.append(guidance_radius)
-
+                        # Use same constraint radius as MMD+PP
+                        radius_l.append(params.vertex_constraint_radius)
         if len(q_l) > 0:
             soft_constraint = MultiPointConstraint(q_l=q_l, t_range_l=t_range_l)
             soft_constraint.radius_l = radius_l
             soft_constraint.is_soft = True
-            # Continuous-field metadata for downstream use
-            soft_constraint.constraint_type = 'inter_robot_continuous'
-            soft_constraint.lambda_dyn = 3.0
             agent_constraint_l.append(soft_constraint)
         return agent_constraint_l
 
-    def create_continuous_guidance_constraints(self, planned_paths: List[torch.Tensor], 
-                                               current_agent_id: int) -> List[MultiPointConstraint]:
+    def compute_vector_field_priorities(self, planned_trajectories: List[torch.Tensor], 
+                                        current_agent_id: int) -> List[float]:
         """
-        Create continuous-space inter-robot collision constraints for MMF+PP.
-        """
-        if len(planned_paths) == 0:
-            return []
-
-        def _ensure_pos(path):
-            return path[..., :2] if path.shape[-1] >= 2 else path
-
-        q_l = []
-        t_range_l = []
-        radius_l = []
+        Compute dynamic priorities using vector field approach
         
-        # Robot collision parameters
+        Args:
+            planned_trajectories: list of already planned trajectories
+            current_agent_id: current agent to compute priority for
+            
+        Returns:
+            List of priorities for all agents
+        """
+        priorities = []
         robot_radius = getattr(params, 'robot_planar_disk_radius', 0.05)
-        collision_radius = 2 * robot_radius
-        guidance_radius = collision_radius * 3.0  # Wider influence
-        lambda_dyn = 4.0  # Guidance strength metadata
         
-        # Higher-priority agents only
-        for other_agent_id in range(current_agent_id):
-            if other_agent_id >= len(planned_paths):
-                continue
-            pos_other = _ensure_pos(planned_paths[other_agent_id])
-            T_other = pos_other.shape[0]
-            for t_other in range(0, T_other, 2):
-                t_agent = t_other + self.start_time_l[other_agent_id] - self.start_time_l[current_agent_id]
-                if 0 <= t_agent < params.horizon:
-                    q_l.append(pos_other[t_other])
-                    t_start = max(0, t_agent - 3)
-                    t_end = min(params.horizon - 1, t_agent + 4)
-                    t_range_l.append((t_start, t_end))
-                    radius_l.append(guidance_radius)
-
-        if len(q_l) == 0:
-            return []
-            
-        c = MultiPointConstraint(q_l=q_l, t_range_l=t_range_l)
-        c.radius_l = radius_l
-        c.is_soft = True
-        c.constraint_type = 'inter_robot_continuous'
-        c.lambda_dyn = lambda_dyn
-        c.agent_id = current_agent_id
-        c.source_agent_id = 'mixed'
-        print(f"Created continuous guidance field with {len(q_l)} points for agent {current_agent_id}")
-        return [c]
-
-    # ------------------------------------------
-    # MMF+PP: continuous constraint field route
-    # ------------------------------------------
-    def plan_mmf_pp(self, runtime_limit=1000, **kwargs):
-        """
-        True MMF+PP: Multi-robot motion planning with constraint vector fields integrated
-        during inference via a dynamic guide. No post-hoc filtering.
-        """
-        start_time = time.time()
-        success_status = TrialSuccessStatus.UNKNOWN
-        planned_trajectories: List[torch.Tensor] = []
-        
-        # Hyperparameters (overridable via kwargs)
-        lambda_repulsion_base = float(kwargs.get('lambda_repulsion_base', 2.0))
-        lambda_goal_attraction = float(kwargs.get('lambda_goal_attraction', 0.1))
-        priority_lambda_multiplier = float(kwargs.get('priority_lambda_multiplier', 0.5))
-        influence_radius_multiplier = float(kwargs.get('influence_radius_multiplier', 4.0))
-        constraint_epsilon = float(kwargs.get('constraint_epsilon', 1e-4))
-        use_priority_scaling = bool(kwargs.get('use_priority_scaling', True))
-        constraint_integration_method = kwargs.get('constraint_integration_method', 'rkf45')
-        
-        print(CYAN + "Starting True MMF+PP with constraint vector fields..." + RESET)
-        print(f"  - Base λ_repulsion: {lambda_repulsion_base}, λ_goal: {lambda_goal_attraction}")
-        print(f"  - Priority scaling: {priority_lambda_multiplier} per agent")
-        print(f"  - Influence radius multiplier: {influence_radius_multiplier}x")
-        
+        # Get current positions of all agents
+        current_positions = []
         for agent_id in range(self.num_agents):
-            if time.time() - start_time > runtime_limit:
-                print(RED + "Runtime limit reached." + RESET)
-                success_status = TrialSuccessStatus.FAIL_RUNTIME_LIMIT
-                break
-
-            print(CYAN + f"Planning agent {agent_id} with vector field constraints..." + RESET)
-            planner = self.low_level_planner_l[agent_id]
-
-            # Ensure constraint-aware planner
-            if not isinstance(planner, FlowMatchingPlannerWithConstraints):
-                device_str = str(planner.device) if hasattr(planner, 'device') and hasattr(planner.device, 'type') else getattr(planner, 'device', 'cuda')
-                planner = FlowMatchingPlannerWithConstraints(
-                    model_dir=planner.model_dir,
-                    device=device_str,
-                    tensor_args=planner.tensor_args,
-                    use_guidance=getattr(planner, 'use_guidance', True),
-                    guide_scale=getattr(planner, 'guide_scale', 5.0),
-                    collision_guide_scale=getattr(planner, 'collision_guide_scale', None),
-                    n_flow_steps=getattr(planner, 'n_flow_steps', 25),
-                    n_guide_steps=getattr(planner, 'n_guide_steps', 2),
-                    start_guide_fraction=getattr(planner, 'start_guide_fraction', 0.7),
-                    sampling_method=constraint_integration_method,
-                    env=getattr(planner, 'env', None),
-                    robot=getattr(planner, 'robot', None),
-                    task=getattr(planner, 'task', None),
-                    debug=getattr(planner, 'debug', False),
-                    results_dir=getattr(planner, 'results_dir', None),
-                )
-                self.low_level_planner_l[agent_id] = planner
-
-            # Configure field hyperparameters per priority
-            if hasattr(planner, 'constraint_field'):
-                if use_priority_scaling:
-                    planner.constraint_field.lambda_repulsion = lambda_repulsion_base * (1.0 + agent_id * priority_lambda_multiplier)
-                else:
-                    planner.constraint_field.lambda_repulsion = lambda_repulsion_base
-                planner.constraint_field.lambda_goal = lambda_goal_attraction
-                planner.constraint_field.epsilon = constraint_epsilon
-                robot_radius = getattr(params, 'robot_planar_disk_radius', 0.05)
-                planner.constraint_field.influence_radius = robot_radius * influence_radius_multiplier
-                print(f"  - λ_repulsion={planner.constraint_field.lambda_repulsion:.2f}, λ_goal={planner.constraint_field.lambda_goal:.2f}, R_inf={planner.constraint_field.influence_radius:.3f}")
-
-            # Higher-priority agents act as dynamic obstacles
-            other_trajs = [p.detach() for p in planned_trajectories]
-
-            # Run constraint-aware inference
-            out = planner.integrate_with_constraints(
-                start_state=self.start_state_pos_l[agent_id],
-                goal_state=self.goal_state_pos_l[agent_id],
-                other_agent_trajectories=other_trajs,
-                method=constraint_integration_method,
-            )
-
-            if (out.trajs_final is None) or (len(out.trajs_final) == 0):
-                print(RED + f"Planning failed for agent {agent_id}" + RESET)
-                success_status = TrialSuccessStatus.FAIL_NO_SOLUTION
-                break
-
-            best_idx = out.idx_best_traj if out.idx_best_traj is not None else 0
-            best_trajectory = out.trajs_final[best_idx].detach()
-            planned_trajectories.append(best_trajectory)
-            print(GREEN + f"Agent {agent_id} planned successfully." + RESET)
-
-        # Final status + conflict check
-        if success_status == TrialSuccessStatus.UNKNOWN:
-            conflicts = self._check_continuous_conflicts(planned_trajectories)
-            print((RED if len(conflicts) else GREEN) + f"Final vector field conflicts: {len(conflicts)}" + RESET)
-            success_status = TrialSuccessStatus.SUCCESS if len(conflicts) == 0 else TrialSuccessStatus.FAIL_COLLISION_AGENTS
-
-        # Pad and return
-        if planned_trajectories:
-            planned_trajectories = global_pad_paths(planned_trajectories, self.start_time_l)
+            if agent_id < len(planned_trajectories):
+                # Use current position from planned trajectory
+                current_positions.append(planned_trajectories[agent_id][0, :2])
+            else:
+                # Use start position for not-yet-planned agents
+                current_positions.append(self.start_state_pos_l[agent_id][:2])
         
-        num_conflicts = len(self._check_continuous_conflicts(planned_trajectories)) if planned_trajectories else 0
-        planning_time = time.time() - start_time
-        print(GREEN + f"True MMF+PP completed in {planning_time:.2f}s" + RESET)
-        print("  - Constraint vector fields applied during inference (dynamic guide)")
-        return planned_trajectories, 0, success_status, num_conflicts
-
-    def _check_continuous_conflicts(self, trajectories: List[torch.Tensor]) -> List[Conflict]:
-        """
-        Check for conflicts in continuous space using robot collision detection.
-        """
-        if not trajectories:
-            return []
+        # Get goal positions
+        goal_positions = [goal[:2] for goal in self.goal_state_pos_l]
         
-        padded_paths = global_pad_paths(trajectories, self.start_time_l)
-        paths_pos = [self.reference_robot.get_position(path) for path in padded_paths]
-        
-        conflicts = []
-        max_t = max(len(path) for path in paths_pos)
-        
-        for t in range(max_t):
-            positions = []
-            for path in paths_pos:
-                idx = min(t, len(path) - 1)
-                positions.append(path[idx])
-            positions = torch.stack(positions)
+        # Compute priorities for each agent
+        for agent_id in range(self.num_agents):
+            # 1. Goal-directed component (inverse of distance to goal)
+            goal_dist = torch.norm(goal_positions[agent_id] - current_positions[agent_id])
+            goal_priority = 1.0 / (goal_dist + 0.1)  # Add small epsilon to avoid division by zero
             
-            # Check robot-robot collisions
-            collisions_pairwise, _ = self.reference_robot.check_rr_collisions(positions)
-            if torch.any(collisions_pairwise):
-                num_agents = positions.shape[0]
-                for a in range(num_agents):
-                    for b in range(a + 1, num_agents):
-                        if collisions_pairwise[..., a, b]:
-                            conflicts.append(
-                                VertexConflict([a, b], [positions[a], positions[b]], t)
-                            )
-        return conflicts
+            # 2. Congestion-avoidance component
+            congestion_priority = 0.0
+            for other_id in range(self.num_agents):
+                if other_id != agent_id:
+                    dist = torch.norm(current_positions[agent_id] - current_positions[other_id])
+                    if dist < 5.0 * robot_radius:  # Only consider nearby agents
+                        congestion_priority += 1.0 / (dist + 0.1)
+            congestion_priority = -congestion_priority  # Negative because we want to avoid congestion
+            
+            # 3. Critical-area component (simplified - assume no critical areas for now)
+            critical_priority = 0.0
+            
+            # Combined priority
+            priority = 0.5 * goal_priority + 0.3 * congestion_priority + 0.2 * critical_priority
+            priorities.append(priority.item())
+        
+        return priorities
+    
+    
 
     def get_conflicts(self, state: SearchState) -> List[Conflict]:
         """
@@ -444,7 +315,6 @@ class PrioritizedPlanning:
         best_path_l = [state.path_bl[i][ix_best_path_in_batch].squeeze(0) for i, ix_best_path_in_batch in
                        enumerate(state.ix_best_path_in_batch_l)]
         best_path_l = global_pad_paths(best_path_l, self.start_time_l)
-
         paths_pos_l = [self.reference_robot.get_position(path) for path in best_path_l]
         if len(paths_pos_l) == 0:
             return []

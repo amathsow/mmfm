@@ -113,6 +113,7 @@ class FlowMatchingModel(nn.Module, ABC):
         self.model = model  # Neural network that predicts vector field
         self.context_model = context_model  # Processes environment/task info
         self.n_flow_steps = n_flow_steps  # Integration steps for ODE solver
+
         self.state_dim = self.model.state_dim  # Dimension of robot state (position + velocity)
         self.sigma_min = sigma_min  # Minimum noise for numerical stability
         self.loss_type = loss_type  # Which loss function to use during training
@@ -257,6 +258,14 @@ class FlowMatchingModel(nn.Module, ABC):
         """
         dt = 1.0 / self.n_flow_steps  # Time step size
         
+        # Debug: Print guidance frequency info (only once)
+        if hasattr(self, '_debug_printed') is False:
+            print(f"ODE Integration: {self.n_flow_steps} steps, dt={dt:.6f}")
+            if self.use_guidance:
+                total_guidance_steps = self.n_flow_steps * self.n_guide_steps
+                print(f"Total guidance applications per trajectory: {total_guidance_steps}")
+            self._debug_printed = True
+        
         for i in range(self.n_flow_steps):
             t_current = i / self.n_flow_steps  # Current time in [0,1]
             t_batch = torch.full((x.shape[0],), t_current, device=x.device)
@@ -264,20 +273,21 @@ class FlowMatchingModel(nn.Module, ABC):
             # Get vector field prediction from neural network
             v_pred = self.predict_vector_field(x, t_batch, context=context)
             
-            # Apply physics-based guidance (collision avoidance, smoothness)
-            if self.use_guidance and self.guide_manager is not None:
-                v_pred = self._apply_guidance(x, v_pred, t_current)
-            
             # Euler integration step: x_new = x + dt * dx/dt
             x = x + dt * v_pred
             
-            # Re-apply hard constraints after each step
+            # Re-apply hard constraints after integration step
             if hard_conds is not None:
                 for t_cond, value in hard_conds.items():
                     if t_cond == -1:
                         t_cond = x.shape[1] - 1
                     if 0 <= t_cond < x.shape[1]:
                         x[:, t_cond] = value.expand(x.shape[0], -1)
+            
+            # CRITICAL: Apply iterative guidance like MMD does (n_guide_steps times)
+            # This is applied AFTER the integration step, similar to MMD's guide_gradient_steps
+            if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
+                x = self._apply_iterative_guidance(x, t_current, hard_conds)
         
         return x
 
@@ -303,20 +313,9 @@ class FlowMatchingModel(nn.Module, ABC):
             
             # RK4 method: compute 4 slope estimates and combine them
             k1 = self.predict_vector_field(x, t_batch, context=context)
-            if self.use_guidance and self.guide_manager is not None:
-                k1 = self._apply_guidance(x, k1, t_current)
-            
             k2 = self.predict_vector_field(x + 0.5 * dt * k1, t_batch + 0.5 * dt, context=context)
-            if self.use_guidance and self.guide_manager is not None:
-                k2 = self._apply_guidance(x + 0.5 * dt * k1, k2, t_current + 0.5 * dt)
-            
             k3 = self.predict_vector_field(x + 0.5 * dt * k2, t_batch + 0.5 * dt, context=context)
-            if self.use_guidance and self.guide_manager is not None:
-                k3 = self._apply_guidance(x + 0.5 * dt * k2, k3, t_current + 0.5 * dt)
-            
             k4 = self.predict_vector_field(x + dt * k3, t_batch + dt, context=context)
-            if self.use_guidance and self.guide_manager is not None:
-                k4 = self._apply_guidance(x + dt * k3, k4, t_current + dt)
             
             # Weighted combination of slopes
             x = x + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
@@ -328,6 +327,10 @@ class FlowMatchingModel(nn.Module, ABC):
                         t_cond = x.shape[1] - 1
                     if 0 <= t_cond < x.shape[1]:
                         x[:, t_cond] = value.expand(x.shape[0], -1)
+            
+            # CRITICAL: Apply iterative guidance AFTER the RK4 step (like MMD does)
+            if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
+                x = self._apply_iterative_guidance(x, t_current, hard_conds)
         
         return x
 
@@ -353,16 +356,8 @@ class FlowMatchingModel(nn.Module, ABC):
             
             # RKF45 coefficients (simplified version)
             k1 = self.predict_vector_field(x, t_batch, context=context)
-            if self.use_guidance and self.guide_manager is not None:
-                k1 = self._apply_guidance(x, k1, t_current)
-            
             k2 = self.predict_vector_field(x + dt * k1/4, t_batch + dt/4, context=context)
-            if self.use_guidance and self.guide_manager is not None:
-                k2 = self._apply_guidance(x + dt * k1/4, k2, t_current + dt/4)
-            
             k3 = self.predict_vector_field(x + dt * (3*k1 + 9*k2)/32, t_batch + 3*dt/8, context=context)
-            if self.use_guidance and self.guide_manager is not None:
-                k3 = self._apply_guidance(x + dt * (3*k1 + 9*k2)/32, k3, t_current + 3*dt/8)
             
             # Use 4th order estimate
             x = x + dt * (2*k1 + 3*k2 + 4*k3) / 9
@@ -374,39 +369,67 @@ class FlowMatchingModel(nn.Module, ABC):
                         t_cond = x.shape[1] - 1
                     if 0 <= t_cond < x.shape[1]:
                         x[:, t_cond] = value.expand(x.shape[0], -1)
+            
+            # CRITICAL: Apply iterative guidance AFTER the RKF45 step (like MMD does)
+            if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
+                x = self._apply_iterative_guidance(x, t_current, hard_conds)
         
         return x
 
-    def _apply_guidance(self, x, v_pred, t):
+    def _apply_iterative_guidance(self, x, t, hard_conds=None):
         """
-        Apply physics-based guidance to the predicted vector field.
-        
-        Used in: Inference to add collision avoidance and smoothness constraints
+        Apply iterative guidance like MMD's guide_gradient_steps.
+        This performs n_guide_steps gradient descent steps to refine the trajectory.
         
         Args:
             x: Current trajectory [batch, horizon, state_dim]
-            v_pred: Predicted vector field from neural network
             t: Current time in flow [0,1]
+            hard_conds: Hard constraints to re-apply after each guidance step
         
         Returns:
-            Modified vector field with physics constraints applied
+            Refined trajectory after iterative guidance
+        """
+        if not self.use_guidance or self.guide_manager is None:
+            return x
+        
+        # Apply n_guide_steps iterative gradient descent steps
+        for _ in range(self.n_guide_steps):
+            try:
+                # Compute guidance gradients (collision avoidance, smoothness, constraints)
+                guidance_grad = self.guide_manager.compute_guidance_gradients(x, t)
+                
+                # Gradient descent step: move trajectory away from collisions/constraints
+                x = x - self.guide_scale * guidance_grad
+                
+                # Re-apply hard constraints after each guidance step (like MMD does)
+                if hard_conds is not None:
+                    for t_cond, value in hard_conds.items():
+                        if t_cond == -1:
+                            t_cond = x.shape[1] - 1
+                        if 0 <= t_cond < x.shape[1]:
+                            x[:, t_cond] = value.expand(x.shape[0], -1)
+            except Exception as e:
+                # If guidance fails, continue with current x
+                break
+        
+        return x
+    
+    def _apply_guidance(self, x, v_pred, t):
+        """
+        DEPRECATED: Old single-step guidance. Keeping for compatibility.
+        Use _apply_iterative_guidance instead for MMD-style guidance.
         """
         if not self.use_guidance or self.guide_manager is None:
             return v_pred
         
-        # Only apply guidance in later stages (when trajectory is more formed)
         if t < self.start_guide_fraction:
             return v_pred
         
         try:
-            # Get physics-based corrections (collision avoidance, smoothness)
             guidance_grad = self.guide_manager.compute_guidance_gradients(x, t)
-            
-            # Combine neural network prediction with physics constraints
             v_guided = v_pred - self.guide_scale * guidance_grad
             return v_guided
         except Exception as e:
-            # If guidance fails, fall back to pure neural network prediction
             return v_pred
 
     def run_inference(self,

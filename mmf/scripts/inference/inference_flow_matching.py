@@ -25,7 +25,7 @@ from torch_robotics.torch_utils.torch_utils import get_torch_device
 from torch_robotics.torch_utils.seed import fix_random_seed
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
 from torch_robotics.environments.env_conveyor_2d import EnvConveyor2D
-from torch_robotics.trajectory.utils import interpolate_traj_via_points
+from mmf.utils.trajectory_utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.trajectory.metrics import compute_path_length_from_pos, compute_average_acceleration_from_pos_vel
 
