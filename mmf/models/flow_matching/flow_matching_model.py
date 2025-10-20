@@ -8,6 +8,7 @@ import torch
 import torch.nn as nn
 import numpy as np
 import einops
+from copy import copy
 from abc import ABC
 from typing import Dict, Optional, List, Any
 
@@ -197,6 +198,32 @@ class FlowMatchingModel(nn.Module, ABC):
         """
         return self.forward(x_t, t, context=context)
 
+    def _apply_hard_conditioning(self, x, hard_conds):
+        """
+        Apply hard conditioning (like MMD's apply_hard_conditioning).
+        Overwrites trajectory at specified timesteps with hard condition values.
+        
+        Args:
+            x: Trajectory [batch, horizon, state_dim]
+            hard_conds: Dict of {timestep: value} where value is [batch, state_dim] or [state_dim]
+        
+        Returns:
+            x with hard conditions applied
+        """
+        if hard_conds is None:
+            return x
+            
+        for t_cond, value in hard_conds.items():
+            if t_cond == -1:  # -1 means final timestep
+                t_cond = x.shape[1] - 1
+            if 0 <= t_cond < x.shape[1]:
+                # Handle both batched [batch, state_dim] and unbatched [state_dim] values
+                if value.ndim == 1:
+                    x[:, t_cond] = value.expand(x.shape[0], -1)
+                else:
+                    x[:, t_cond] = value
+        return x
+
     def sample_trajectory(self, 
                          context=None,
                          hard_conds=None,
@@ -224,13 +251,8 @@ class FlowMatchingModel(nn.Module, ABC):
         # Start from random noise (this gets transformed into smooth trajectories)
         x = torch.randn(n_samples, horizon, self.state_dim, device=device)
         
-        # Apply hard constraints (start/goal positions that must be satisfied)
-        if hard_conds is not None:
-            for t_cond, value in hard_conds.items():
-                if t_cond == -1:  # -1 means final timestep
-                    t_cond = horizon - 1
-                if 0 <= t_cond < horizon:
-                    x[:, t_cond] = value.expand(n_samples, -1)
+        # Apply hard conditioning initially (like MMD line 195)
+        x = self._apply_hard_conditioning(x, hard_conds)
         
         # Choose ODE integration method
         if sampling_method == 'euler':
@@ -242,6 +264,7 @@ class FlowMatchingModel(nn.Module, ABC):
         else:
             raise ValueError(f"Unknown sampling method: {sampling_method}")
 
+    @torch.no_grad()
     def _sample_with_euler(self, x, context=None, hard_conds=None):
         """
         Euler method for ODE integration (first-order, fast but less accurate).
@@ -273,24 +296,25 @@ class FlowMatchingModel(nn.Module, ABC):
             # Get vector field prediction from neural network
             v_pred = self.predict_vector_field(x, t_batch, context=context)
             
-            # Euler integration step: x_new = x + dt * dx/dt
-            x = x + dt * v_pred
+            # Euler integration step with optional embedded constraint drift
+            v = v_pred
+            if self.guide_manager is not None and hasattr(self.guide_manager, 'compute_constraint_drift'):
+                drift = self.guide_manager.compute_constraint_drift(x, t_current)
+                if drift is not None:
+                    v = v + drift
+            x = x + dt * v
             
-            # Re-apply hard constraints after integration step
-            if hard_conds is not None:
-                for t_cond, value in hard_conds.items():
-                    if t_cond == -1:
-                        t_cond = x.shape[1] - 1
-                    if 0 <= t_cond < x.shape[1]:
-                        x[:, t_cond] = value.expand(x.shape[0], -1)
+            # Re-apply hard conditioning after each step (like MMD line 202)
+            x = self._apply_hard_conditioning(x, hard_conds)
             
-            # CRITICAL: Apply iterative guidance like MMD does (n_guide_steps times)
-            # This is applied AFTER the integration step, similar to MMD's guide_gradient_steps
+            # Optional autograd guidance (kept for compatibility)
             if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
-                x = self._apply_iterative_guidance(x, t_current, hard_conds)
+                if hasattr(self.guide_manager, 'compute_guidance_gradients'):
+                    x = self._apply_iterative_guidance(x, t_current, hard_conds)
         
         return x
 
+    @torch.no_grad()
     def _sample_with_rk4(self, x, context=None, hard_conds=None):
         """
         4th-order Runge-Kutta method (higher accuracy but slower).
@@ -317,23 +341,25 @@ class FlowMatchingModel(nn.Module, ABC):
             k3 = self.predict_vector_field(x + 0.5 * dt * k2, t_batch + 0.5 * dt, context=context)
             k4 = self.predict_vector_field(x + dt * k3, t_batch + dt, context=context)
             
-            # Weighted combination of slopes
-            x = x + (dt / 6.0) * (k1 + 2*k2 + 2*k3 + k4)
+            # Weighted combination of slopes with optional embedded constraint drift
+            v = (k1 + 2*k2 + 2*k3 + k4) / 6.0
+            if self.guide_manager is not None and hasattr(self.guide_manager, 'compute_constraint_drift'):
+                drift = self.guide_manager.compute_constraint_drift(x, t_current)
+                if drift is not None:
+                    v = v + drift
+            x = x + dt * v
             
-            # Re-apply hard constraints
-            if hard_conds is not None:
-                for t_cond, value in hard_conds.items():
-                    if t_cond == -1:
-                        t_cond = x.shape[1] - 1
-                    if 0 <= t_cond < x.shape[1]:
-                        x[:, t_cond] = value.expand(x.shape[0], -1)
+            # Re-apply hard conditioning after each step (like MMD line 202)
+            x = self._apply_hard_conditioning(x, hard_conds)
             
-            # CRITICAL: Apply iterative guidance AFTER the RK4 step (like MMD does)
+            # Optional autograd guidance (kept for compatibility)
             if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
-                x = self._apply_iterative_guidance(x, t_current, hard_conds)
+                if hasattr(self.guide_manager, 'compute_guidance_gradients'):
+                    x = self._apply_iterative_guidance(x, t_current, hard_conds)
         
         return x
 
+    @torch.no_grad()
     def _sample_with_rkf45(self, x, context=None, hard_conds=None):
         """
         Runge-Kutta-Fehlberg method with adaptive step sizing.
@@ -359,8 +385,13 @@ class FlowMatchingModel(nn.Module, ABC):
             k2 = self.predict_vector_field(x + dt * k1/4, t_batch + dt/4, context=context)
             k3 = self.predict_vector_field(x + dt * (3*k1 + 9*k2)/32, t_batch + 3*dt/8, context=context)
             
-            # Use 4th order estimate
-            x = x + dt * (2*k1 + 3*k2 + 4*k3) / 9
+            # Use 4th order estimate with optional embedded constraint drift
+            v4 = (2*k1 + 3*k2 + 4*k3) / 9
+            if self.guide_manager is not None and hasattr(self.guide_manager, 'compute_constraint_drift'):
+                drift = self.guide_manager.compute_constraint_drift(x, t_current)
+                if drift is not None:
+                    v4 = v4 + drift
+            x = x + dt * v4
             
             # Re-apply hard constraints
             if hard_conds is not None:
@@ -370,105 +401,52 @@ class FlowMatchingModel(nn.Module, ABC):
                     if 0 <= t_cond < x.shape[1]:
                         x[:, t_cond] = value.expand(x.shape[0], -1)
             
-            # CRITICAL: Apply iterative guidance AFTER the RKF45 step (like MMD does)
+            # Optional autograd guidance (kept for compatibility)
             if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
-                x = self._apply_iterative_guidance(x, t_current, hard_conds)
+                if hasattr(self.guide_manager, 'compute_guidance_gradients'):
+                    x = self._apply_iterative_guidance(x, t_current, hard_conds)
         
         return x
 
-    def _apply_iterative_guidance(self, x, t, hard_conds=None):
-        """
-        Apply iterative guidance like MMD's guide_gradient_steps.
-        This performs n_guide_steps gradient descent steps to refine the trajectory.
-        
-        Args:
-            x: Current trajectory [batch, horizon, state_dim]
-            t: Current time in flow [0,1]
-            hard_conds: Hard constraints to re-apply after each guidance step
-        
-        Returns:
-            Refined trajectory after iterative guidance
-        """
-        if not self.use_guidance or self.guide_manager is None:
-            return x
-        
-        # Apply n_guide_steps iterative gradient descent steps
-        for _ in range(self.n_guide_steps):
-            try:
-                # Compute guidance gradients (collision avoidance, smoothness, constraints)
-                guidance_grad = self.guide_manager.compute_guidance_gradients(x, t)
-                
-                # Gradient descent step: move trajectory away from collisions/constraints
-                x = x - self.guide_scale * guidance_grad
-                
-                # Re-apply hard constraints after each guidance step (like MMD does)
-                if hard_conds is not None:
-                    for t_cond, value in hard_conds.items():
-                        if t_cond == -1:
-                            t_cond = x.shape[1] - 1
-                        if 0 <= t_cond < x.shape[1]:
-                            x[:, t_cond] = value.expand(x.shape[0], -1)
-            except Exception as e:
-                # If guidance fails, continue with current x
-                break
-        
-        return x
     
-    def _apply_guidance(self, x, v_pred, t):
-        """
-        DEPRECATED: Old single-step guidance. Keeping for compatibility.
-        Use _apply_iterative_guidance instead for MMD-style guidance.
-        """
-        if not self.use_guidance or self.guide_manager is None:
-            return v_pred
-        
-        if t < self.start_guide_fraction:
-            return v_pred
-        
-        try:
-            guidance_grad = self.guide_manager.compute_guidance_gradients(x, t)
-            v_guided = v_pred - self.guide_scale * guidance_grad
-            return v_guided
-        except Exception as e:
-            return v_pred
+  
 
+    @torch.no_grad()
     def run_inference(self,
                      context=None,
                      hard_conds=None,
                      n_samples=1,
                      horizon=64,
                      return_chain=False,
-                     sampling_method='euler'):
-        """
-        Main inference method to generate robot trajectories.
+                     sampling_method='rkf45'):
         
-        Used in: Single-robot planning and multi-robot CBS coordination
         
-        Args:
-            context: Environment/task information
-            hard_conds: Start/goal constraints {0: start_pos, -1: goal_pos}
-            n_samples: Number of candidate trajectories to generate
-            horizon: Trajectory length (number of waypoints)
-            return_chain: Whether to return intermediate steps (for debugging)
-            sampling_method: ODE integration method
+        hard_conds = copy(hard_conds) 
+        context = copy(context) 
         
-        Returns:
-            Generated trajectories [n_samples, horizon, state_dim]
-        """
+        # repeat hard conditions and contexts for n_samples
+        for k, v in hard_conds.items():
+            new_state = einops.repeat(v, 'd -> b d', b=n_samples)
+            hard_conds[k] = new_state
+
+        if context is not None:
+            for k, v in context.items():
+                context[k] = einops.repeat(v, 'd -> b d', b=n_samples)
         
-        with torch.no_grad():  # Disable gradients for faster inference
-            trajectories = self.sample_trajectory(
-                context=context,
-                hard_conds=hard_conds,
-                n_samples=n_samples,
-                horizon=horizon,
-                sampling_method=sampling_method
-            )
+        # Generate trajectories using flow matching
+        trajectories = self.sample_trajectory(
+            context=context,
+            hard_conds=hard_conds,
+            n_samples=n_samples,
+            horizon=horizon,
+            sampling_method=sampling_method
+        )
         
         if return_chain:
-            return [trajectories]  # For compatibility with some interfaces
+            # Wrap in list for compatibility (like MMD, but FM only has 1 step)
+            return trajectories.unsqueeze(0)  # [1, n_samples, horizon, state_dim]
         else:
-            return trajectories
+            return trajectories  # [n_samples, horizon, state_dim]
 
     def run_local_inference(self,
                            seed_trajectory_b,

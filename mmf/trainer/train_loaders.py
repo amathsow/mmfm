@@ -9,7 +9,7 @@ from functools import wraps
 from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
 from mmf.losses.flow_matching_loss import FlowMatchingLoss
 from mmf.trainer.summary import SummaryTrajectoryGeneration
-from mmf.datasets.trajectory_dataset import TrajectoryDataset
+from mmf.datasets.mmd_trajectories import TrajectoryDataset
 
 from torch_robotics.torch_utils.torch_utils import freeze_torch_model_params
 from mmd.models.diffusion_models.temporal_unet import TemporalUnet, UNET_DIM_MULTS
@@ -138,14 +138,8 @@ def get_dataset(dataset_class=None,
     if dataset_class == 'TrajectoryDataset':
         print('\n---------------Loading data')
         
-        # Construct full dataset path 
-        import git
-        repo = git.Repo('.', search_parent_directories=True)
-        dataset_base_dir = os.path.join(repo.working_dir, 'mmf', 'data_trajectories')  
-        full_data_dir = os.path.join(dataset_base_dir, dataset_subdir)
-        
-        # MMF's TrajectoryDataset uses 'data_dir' instead of 'dataset_subdir'
-        full_dataset = TrajectoryDataset(data_dir=full_data_dir, **kwargs)
+        # Use MMD's TrajectoryDataset which expects dataset_subdir
+        full_dataset = TrajectoryDataset(dataset_subdir=dataset_subdir, **kwargs)
         print(full_dataset)
     else:
         raise ValueError(f"Unknown dataset class: {dataset_class}")

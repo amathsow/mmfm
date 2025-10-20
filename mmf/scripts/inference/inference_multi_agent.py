@@ -1,18 +1,9 @@
 """
-MMF Multi-agent inference runner using Theoretical Framework MMF+PP (TODO.md implementation).
-
-Implements complete theoretical framework with:
-- Flow Matching + Optimal Transport trajectory generation  
-- Continuous collision detection using quadratic root-finding
-- Dynamic priority assignment: P_i = w₁||s_i(0) - g_i|| + w₂ρ(s_i(0))
-- Speed modulation: ṡ_i(t) = α(t) · v_θ(s_i(t), t)
-- Constrained RK45 ODE integration with formal guarantees
-
 License: MIT (c) 2025, Amath SOW
 """
 # Standard imports.
 import os
-
+import pickle
 from datetime import datetime
 import time
 from math import ceil
@@ -41,7 +32,7 @@ from mmf.utils.trajectory_utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
 from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT
-from mmf.planners.single_agent import FlowMatchingPlanner, FlowMatchingEnsemble
+from mmf.planners.single_agent import FlowMatchingPlanner
 from mmf.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
 from mmf.common.conflicts import VertexConflict, PointConflict, EdgeConflict
 from mmf.common.trajectory_utils import smooth_trajs, densify_trajs
@@ -67,7 +58,6 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # ============================
     # Arguments for the high/low level planner.
     # ============================
-        # Base low-level planner args - matching MMD exactly (no redundancy!)
     low_level_planner_model_args = {
         'planner_alg': 'flow_matching',
         'n_samples': mmf_params.n_samples,
@@ -172,8 +162,10 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # ============================
     start_l = [start_l[i] + global_model_transforms[agent_skeleton_l[i][0][0]][agent_skeleton_l[i][0][1]]
                for i in range(num_agents)]
+    
     goal_l = [goal_l[i] + global_model_transforms[agent_skeleton_l[i][-1][0]][agent_skeleton_l[i][-1][1]]
               for i in range(num_agents)]
+    
     # ============================
     # Build per-agent transforms & model ids
     # ============================
@@ -256,21 +248,26 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     single_trial_result.success_status = trial_success_status
     single_trial_result.num_collisions_in_solution = num_collisions_in_solution
     single_trial_result.planning_time = planning_time
+
+
     # Discrete collision checks in solution (MMD-style approach)
-    if paths_l and trial_success_status:
-        single_trial_result.num_collisions_in_solution = single_trial_result.num_collisions_in_solution or 0
-        
-        # Simple discrete collision checking
+    # Number of agent pairs in collision.
+    if len(paths_l) > 0 and trial_success_status:
+        # This assumes all paths in the solution are of the same length.
         for t in range(len(paths_l[0])):
             for i in range(num_agents):
                 for j in range(i + 1, num_agents):
-                    if torch.norm(paths_l[i][t, :2] - paths_l[j][t, :2]) < 2.0 * mmf_params.robot_planar_disk_radius:
+                    if torch.norm(paths_l[i][t, :2] - paths_l[j][t, :2]) < 2.0 * params.robot_planar_disk_radius:
+                        # The above should be reference_robot.radius.
                         print(RED, 'Collision in solution:', i, j, t, paths_l[i][t, :2], paths_l[j][t, :2], RESET)
                         single_trial_result.num_collisions_in_solution += 1
         if single_trial_result.num_collisions_in_solution > 0:
             single_trial_result.success_status = TrialSuccessStatus.FAIL_COLLISION_AGENTS
+
     if trial_success_status:
-        # compute metrics (data_adherence, path length, smoothness)
+        # Our metric for determining how well a path is adhering to the data.
+        # Computed by the environment. If it is a single map, the score is the adherence there.
+        # If it is a multi-tile map, the score is the average adherence over all tiles.
         single_trial_result.data_adherence = 0.0
         for agent_id in range(num_agents):
             agent_data_adherence = 0.0
@@ -320,7 +317,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     exp_name = f'mmf_single_trial'
     if trial_success_status and len(paths_l) > 0:
         planner.render_paths(paths_l,
-                             output_fpath=os.path.join(results_dir, f'{exp_name}.png'),
+                             output_fpath=os.path.join(results_dir, f'{exp_name}.gif'),
                              animation_duration=0,
                              plot_trajs=True,
                              show_robot_in_image=True)
@@ -333,22 +330,68 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 5  # Test scalability like MMD
+    test_config_single_tile.num_agents = 5
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "PP"
-    test_config_single_tile.single_agent_planner_class = "FlowMatching"
+    test_config_single_tile.multi_agent_planner_class = "PP"  # Or "ECBS" or "XCBS" or "CBS" or "PP".
+    test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
     test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 5
+    test_config_single_tile.runtime_limit = 60 * 3  # 3 minutes.
     test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    test_config_single_tile.render_animation = True
+    test_config_single_tile.render_animation = True  # Change the `densify_trajs` call above to create nicer animations.
+
     example_type = "single_tile"
+    # example_type = "multi_tile"
+    # ============================
+    # Single tile.
+    # ============================
     if example_type == "single_tile":
+        # Choose the model to use. A model is for a map/robot combination.
+        # test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
         test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
+        # test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
+        # test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
+        # test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
+
+        # Choose starts and goals.
         test_config_single_tile.agent_skeleton_l = [[[0, 0]]] * test_config_single_tile.num_agents
         torch.random.manual_seed(10)
         test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-            get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
+        get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
+        # Another option is to get random starts and goals.
+        # get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
+        #                                  EnvDropRegion2D,
+        #                                  tensor_args,
+        #                                  margin=0.2,
+        #                                  obstacle_margin=0.11)
+        # A third option is to get starts and goals in a "boundary" formation.
+        # get_start_goal_pos_boundary(test_config_single_tile.num_agents, 0.85)
+        # And a final option is to hard-code starts and goals.
+        # (torch.tensor([[-0.8, 0], [0.8, -0]], **tensor_args),
+        #  torch.tensor([[0.8, -0], [-0.8, 0]], **tensor_args))
         print("Starts:", test_config_single_tile.start_state_pos_l)
         print("Goals:", test_config_single_tile.goal_state_pos_l)
+
         run_multi_agent_trial(test_config_single_tile)
+        print(GREEN, 'OK.', RESET)
+
+    # ============================
+    # Multiple tiles example.
+    # ============================
+    if example_type == "multi_tile":
+        test_config_multiple_tiles = test_config_single_tile
+        test_config_multiple_tiles.num_agents = 4
+        test_config_multiple_tiles.stagger_start_time_dt = 5
+        test_config_multiple_tiles.global_model_ids = \
+            [['EnvEmptyNoWait2D-RobotPlanarDisk', 'EnvEmptyNoWait2D-RobotPlanarDisk']]
+
+        test_config_multiple_tiles.agent_skeleton_l = [[[0, 0], [0, 1]],
+                                                       [[0, 1], [0, 0]],
+                                                       [[0, 0], [0, 1]],
+                                                       [[0, 1], [0, 0]]]
+        test_config_multiple_tiles.start_state_pos_l, test_config_multiple_tiles.goal_state_pos_l = \
+            (torch.tensor([[0, 0.8], [0, 0.3], [0, -0.3], [0, -0.8]], **tensor_args),
+             torch.tensor([[0, -0.8], [0, -0.3], [0, 0.3], [0, 0.8]], **tensor_args))
+        print(test_config_multiple_tiles.start_state_pos_l)
+        test_config_multiple_tiles.multi_agent_planner_class = "XECBS"
+        run_multi_agent_trial(test_config_multiple_tiles)
         print(GREEN, 'OK.', RESET)

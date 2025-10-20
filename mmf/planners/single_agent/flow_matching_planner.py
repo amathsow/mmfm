@@ -1,35 +1,32 @@
 """
 Flow Matching Planner for single agent trajectory planning
-License: MIT (c) 2024-2025 Yorai Shaoul / Amath SOW
+License: MIT (c) 2025 Amath SOW
 """
 
 import os
 import torch
+import pickle
+from math import ceil
+from pathlib import Path
 import numpy as np
 from typing import Dict, List, Optional, Tuple, Union, Any
-
+from einops._torch_specific import allow_ops_in_compiled_graph  # requires einops>=0.6.1
 from mmf.planners.single_agent.common import SingleAgentPlanner, PlannerOutput
 from mmf.common.experiences import PathExperience, PathBatchExperience
-from mmf.trainer.train_loaders import get_model
+from mmf.trainer.train_loaders import get_dataset, get_model
 from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
-from mmf.models.flow_matching.flow_matching_guides import (
-    create_default_guide_manager,
-    create_ot_guide_manager,
-)
-from mmf.models.flow_matching.flow_matching_guides import (
-    FlowMatchingConstraintGuide,
-    OTFlowMatchingConstraintGuide,
-)
 from mmf.config.mmf_params import MMFParams as params
-
+from mmf.utils.loading import load_params_from_yaml
+from torch_robotics.robots import *
+from mmf.trainer.train_loaders import get_dataset, get_model
+from torch_robotics.torch_utils.seed import fix_random_seed
+from torch_robotics.torch_utils.torch_timer import TimerCUDA
 from torch_robotics.torch_utils.torch_utils import get_torch_device, freeze_torch_model_params
-from torch_robotics.trajectory.metrics import (
-    compute_smoothness,
-    compute_path_length,
-    compute_variance_waypoints,
-)
+from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_length, compute_variance_waypoints
+from torch_robotics.trajectory.utils import interpolate_traj_via_points
+from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 
-from mp_baselines.planners.costs.cost_functions import CostConstraint
+from mp_baselines.planners.costs.cost_functions import CostCollision, CostComposite, CostGPTrajectory, CostConstraint, CostMaxVelocity
 
 
 class FlowMatchingPlanner(SingleAgentPlanner):
@@ -37,37 +34,43 @@ class FlowMatchingPlanner(SingleAgentPlanner):
 
     def __init__(self,
                  model_dir: str,
+                 # Start/Goal states (required)
+                 start_state_pos: torch.Tensor,
+                 goal_state_pos: torch.Tensor,
+                 # Flow matching parameters (required)
+                 n_flow_steps: int,  
+                 n_samples: int,  
+                 n_guide_steps: int,                  
+                 start_guide_fraction: float,
+                 # Cost weights (required, exactly matching MMD)
+                 weight_grad_cost_collision: float,
+                 weight_grad_cost_smoothness: float,
+                 weight_grad_cost_constraints: float,
+                 weight_grad_cost_soft_constraints: float,
+                 factor_num_interpolated_points_for_collision: float,
+                 trajectory_duration: float,
+                 debug: bool,
+                 # Optional parameters with defaults
                  planner_alg: str = 'flow_matching',
                  device: str = 'cuda',
                  tensor_args: dict = None,
-                 # Start/Goal states (like MMD's MPD)
-                 start_state_pos: torch.Tensor = None,
-                 goal_state_pos: torch.Tensor = None,
-                 # Flow matching parameters 
-                 n_flow_steps: int = 25,  
-                 n_samples: int = 128,  
-                 # Guidance parameters (matching MMD exactly)
-                 use_guidance: bool = True,
-                 n_guide_steps: int = 1,                  
-                 start_guide_fraction: float = 0.5,
+                 use_guidance: bool = False,
                  sampling_method: str = 'rkf45',
-                 # Cost weights (exactly matching MMD)
-                 weight_grad_cost_collision: float = 2e-2,
-                 weight_grad_cost_smoothness: float = 8e-2,
-                 weight_grad_cost_constraints: float = 2e-1,
-                 weight_grad_cost_soft_constraints: float = 2e-2,
-                 factor_num_interpolated_points_for_collision: float = 4.0,
-                 trajectory_duration: float = 5.0,
-                 # Environment and robot
-                 env=None,
-                 robot=None,
-                 task=None,
-                 # Other parameters
-                 debug: bool = False,
                  results_dir: str = None,  
                  **kwargs):
 
         super().__init__()
+
+        self.constraints = []
+        self.weight_grad_cost_constraints = weight_grad_cost_constraints
+        self.weight_grad_cost_soft_constraints = weight_grad_cost_soft_constraints
+
+        ####################################
+        fix_random_seed(params.seed)
+        ####################################
+        print(f'####################################')
+        print(f'Initializing Planner with Model -- FlowMatchingPlanner')
+        print(f'Algorithm -- FlowMatching')
 
         self.model_dir = model_dir
         self.planner_alg = planner_alg
@@ -75,543 +78,309 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         self.tensor_args = tensor_args or {'device': self.device, 'dtype': torch.float32}
         self.results_dir = results_dir or "results"  
 
-        # Flow matching parameters
-        self.n_flow_steps = n_flow_steps
-        self.n_samples = n_samples
+        args = load_params_from_yaml(os.path.join(model_dir, "args.yaml"))
         
-
-
-        # Guidance parameters (matching MMD exactly)
-        self.use_guidance = use_guidance
-        self.n_guide_steps = n_guide_steps
-        self.start_guide_fraction = start_guide_fraction
-        self.default_sampling_method = sampling_method
+        ####################################
+        # Load dataset with env, robot, task. The TrajectoryDataset type is used here.
         
-        # Cost weights (exactly matching MMD)
-        self.weight_grad_cost_collision = weight_grad_cost_collision
-        self.weight_grad_cost_smoothness = weight_grad_cost_smoothness
-        self.weight_grad_cost_constraints = weight_grad_cost_constraints
-        self.weight_grad_cost_soft_constraints = weight_grad_cost_soft_constraints
-        self.factor_num_interpolated_points_for_collision = factor_num_interpolated_points_for_collision
-        self.trajectory_duration = trajectory_duration
-
-        # Environment and robot
-        self.env = env
-        self.robot = robot
-        self.task = task
-
-        self.debug = debug
-        
-        # Store start/goal states (like MMD's MPD)
-        self.start_state_pos = start_state_pos.clone() if start_state_pos is not None else None
-        self.goal_state_pos = goal_state_pos.clone() if goal_state_pos is not None else None
-        
-        # Constraint storage (like MMD)
-        self.constraints = []
-        self.constraint_costs = []
-
-        # Load model
-        self.model = self._load_model()
-
-        if self.robot is None or self.task is None:
-            self._load_dataset_objects()
-
-        # Setup guidance system
-        if self.use_guidance:
-            self._setup_guidance_system()
-            # Propagate start_guide_fraction and guide_scale to model
-            if hasattr(self.model, 'start_guide_fraction'):
-                self.model.start_guide_fraction = self.start_guide_fraction
-            if hasattr(self.model, 'guide_scale'):
-                # Use combined scale from weights (keep same magnitude as MMD)
-                self.model.guide_scale = 1.0
-
-        print(f"FlowMatchingPlanner initialized with guidance: {self.use_guidance}")
-
-    def _load_model(self) -> FlowMatchingModel:
-        """Load the trained flow matching model"""
-        # Load training configuration
-        config_path = os.path.join(self.model_dir, 'args.yaml')
-        if os.path.exists(config_path):
-            import yaml
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-        else:
-            print(f"Warning: No config file found at {config_path}, using defaults")
-            config = {}
-
-        # Create model using get_model
-        model = get_model(
-            model_class='FlowMatchingModel',
-            tensor_args=self.tensor_args,
-            n_flow_steps=self.n_flow_steps,  # Force use of current parameter, not saved config
-            n_guide_steps=self.n_guide_steps,  # Force use of current parameter, not default
-            sigma_min=config.get('sigma_min', 1e-4),
-            loss_type=config.get('loss_type', 'flow_matching'),
-            state_dim=config.get('state_dim', 4),
-            n_support_points=config.get('n_support_points', 64),
-            unet_input_dim=config.get('unet_input_dim', 32),
-            dim_mults_option=config.get('unet_dim_mults_option', 0),
+        train_subset, train_dataloader, val_subset, val_dataloader = get_dataset(
+            dataset_class='TrajectoryDataset',
+            use_extra_objects=True,
+            obstacle_cutoff_margin=0.05,
+            **args,
+            tensor_args=self.tensor_args
         )
-
-        # Find and load checkpoint
-        checkpoint_dir = os.path.join(self.model_dir, 'checkpoints')
-        if os.path.exists(checkpoint_dir):
-            checkpoint_files = [f for f in os.listdir(checkpoint_dir) if f.endswith('.pth') and not f.endswith('_state_dict.pth')]
-            state_dict_files = [f for f in os.listdir(checkpoint_dir) if f.endswith('_state_dict.pth')]
-            
-            if checkpoint_files:
-                # Filter out potentially corrupted 'current' files
-                valid_checkpoints = [f for f in checkpoint_files if 'current' not in f]
-                if not valid_checkpoints:
-                    valid_checkpoints = checkpoint_files
-                
-                # Use the latest valid checkpoint
-                latest_checkpoint = max(valid_checkpoints, key=lambda x: self._extract_step_from_filename(x))
-                checkpoint_path = os.path.join(checkpoint_dir, latest_checkpoint)
-                print(f"Loading model from: {checkpoint_path}")
-                
-                try:
-                    checkpoint = torch.load(checkpoint_path, map_location=self.device)
-                    if isinstance(checkpoint, dict):
-                        if 'model' in checkpoint:
-                            model.load_state_dict(checkpoint['model'])
-                        else:
-                            model.load_state_dict(checkpoint)
-                    else:
-                        # Don't replace the entire model - just load the weights
-                        # This preserves our updated parameters like n_flow_steps
-                        model.load_state_dict(checkpoint.state_dict())
-                except Exception as e:
-                    print(f"Failed to load {checkpoint_path}: {e}")
-                    # Try state_dict files as fallback
-                    if state_dict_files:
-                        latest_state_dict = max(state_dict_files, key=lambda x: self._extract_step_from_filename(x))
-                        state_dict_path = os.path.join(checkpoint_dir, latest_state_dict)
-                        print(f"Trying state_dict fallback: {state_dict_path}")
-                        state_dict = torch.load(state_dict_path, map_location=self.device)
-                        model.load_state_dict(state_dict)
-            elif state_dict_files:
-                # Only state_dict files available
-                latest_state_dict = max(state_dict_files, key=lambda x: self._extract_step_from_filename(x))
-                state_dict_path = os.path.join(checkpoint_dir, latest_state_dict)
-                print(f"Loading state_dict from: {state_dict_path}")
-                state_dict = torch.load(state_dict_path, map_location=self.device)
-                model.load_state_dict(state_dict)
-
-        model.eval()
-        freeze_torch_model_params(model)
-        return model
-
-    def _extract_step_from_filename(self, filename: str) -> int:
-        """Extract step number from checkpoint filename"""
-        try:
-            if 'current' in filename:
-                return 999999
-            elif 'iter_' in filename:
-                iter_part = filename.split('iter_')[1].split('.pth')[0]
-                return int(iter_part)
-            else:
-                parts = filename.replace('.pth', '').split('_')
-                if len(parts) >= 3:
-                    return int(parts[-1])
-                return 0
-        except:
-            return 0
-
-    def _load_dataset_objects(self):
-        """Load dataset and extract robot, task, env objects"""
-        try:
-            config_path = os.path.join(self.model_dir, 'args.yaml')
-            if not os.path.exists(config_path):
-                raise ValueError(f"No config file found at {config_path}")
-
-            import yaml
-            with open(config_path, 'r') as f:
-                config = yaml.safe_load(f)
-
-            dataset_subdir = config.get('dataset_subdir', '')
-            if not dataset_subdir:
-                raise ValueError(f"No dataset_subdir found in config")
-
-            # Load from dataset
-            from mmf.datasets.mmd_trajectories import TrajectoryDataset
-            dataset = TrajectoryDataset(
-                dataset_subdir=dataset_subdir,
-                include_velocity=True,
-                normalizer='LimitsNormalizer',
-                tensor_args=self.tensor_args
-            )
-
-            # Store dataset for guidance system
-            self.dataset = dataset
-            self.robot = dataset.robot
-            self.task = dataset.task
-            self.env = dataset.env
-
-            print(f"Loaded robot, task, and env from dataset")
-
-        except Exception as e:
-            print(f"Error loading dataset objects: {e}")
-            self.dataset = None
-
-        # Fallback robot
-        if self.robot is None:
-            from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
-            self.robot = RobotPlanarDisk(tensor_args=self.tensor_args)
-            print("Created default RobotPlanarDisk")
-
-    def _setup_guidance_system(self):
-        """Setup MMD-style autograd-based guidance system"""
-        if not self.use_guidance:
-            return
-
-        try:
-            from mp_baselines.planners.costs.cost_functions import (
-                CostCollision, CostComposite, CostGPTrajectory
-            )
-            from mmf.models.flow_matching.flow_matching_guides import FlowMatchingGuideManager
-            from math import ceil
-            
-            # Create cost functions like MMD does
-            cost_collision_l = []
-            weights_grad_cost_l = []
-            
-            # Collision cost
-            collision_fields = self.task.get_collision_fields()
-            for collision_field in collision_fields:
-                cost_collision_l.append(
-                    CostCollision(
-                        self.robot,
-                        64,  # n_support_points
-                        field=collision_field,
-                        sigma_coll=1.0,
-                        tensor_args=self.tensor_args
-                    )
-                )
-                weights_grad_cost_l.append(self.weight_grad_cost_collision)
-            
-            # Smoothness cost
-            dt = self.trajectory_duration / 64
-            cost_smoothness_l = [
-                CostGPTrajectory(
-                    self.robot, 64, dt, sigma_gp=1.0,
+        
+        # Extract objects from the dataset
+        dataset = train_subset.dataset
+        n_support_points = dataset.n_support_points
+        self.env = dataset.env
+        self.robot = dataset.robot
+        self.task = dataset.task
+        self.dataset = dataset
+        
+        dt = trajectory_duration / n_support_points  # time interval for finite differences
+        
+        # Set robot's dt
+        self.robot.dt = dt
+        
+        print(f"Loaded robot, task, and env from dataset")
+        
+        ####################################
+        # Load Flow Matching model (matching MPD approach from line 149)
+        
+        # Flow matching configs
+        flow_matching_configs = dict(
+            n_flow_steps=n_flow_steps,
+            sigma_min=args.get('sigma_min', 1e-4),
+            loss_type=args.get('loss_type', 'flow_matching'),
+        )
+        
+        # UNet configs
+        from mmf.models import UNET_DIM_MULTS
+        unet_configs = dict(
+            state_dim=dataset.state_dim,
+            n_support_points=dataset.n_support_points,
+            unet_input_dim=args['unet_input_dim'],
+            dim_mults=UNET_DIM_MULTS[args['unet_dim_mults_option']],
+        )
+        
+        # Create model using get_model (like MPD line 160)
+        from mmf.models import TemporalUnet
+        flow_matching_model = get_model(
+            model_class='FlowMatchingModel',
+            model=TemporalUnet(**unet_configs),
+            tensor_args=self.tensor_args,
+            **flow_matching_configs,
+            **unet_configs
+        )
+        
+        # Load model weights
+        checkpoint_path = os.path.join(
+            model_dir, 
+            'checkpoints', 
+            'ema_model_current_state_dict.pth' if args.get('use_ema', True) else 'model_current_state_dict.pth'
+        )
+        
+        # Try to find the best checkpoint if current doesn't exist
+        if not os.path.exists(checkpoint_path):
+            checkpoint_dir = os.path.join(model_dir, 'checkpoints')
+            if os.path.exists(checkpoint_dir):
+                checkpoint_files = sorted([f for f in os.listdir(checkpoint_dir) 
+                                         if 'ema_model' in f and f.endswith('.pth')])
+                if checkpoint_files:
+                    checkpoint_path = os.path.join(checkpoint_dir, checkpoint_files[-1])
+        
+        print(f"Loading model from: {checkpoint_path}")
+        flow_matching_model.load_state_dict(
+            torch.load(checkpoint_path, map_location=self.tensor_args['device'])
+        )
+        flow_matching_model.eval()
+        self.model = flow_matching_model    
+        
+        freeze_torch_model_params(self.model)
+        self.model = torch.compile(self.model)
+        
+        ####################################
+        # Run motion planning inference setup (MPD line 205)
+        
+        ########
+        # Normalize start and goal positions (MPD line 208)
+        hard_conds = dataset.get_hard_conditions(torch.vstack((start_state_pos, goal_state_pos)), normalize=True)
+        context = None
+        
+        ########
+        # Set up the planning costs (MPD line 213)
+        # Cost collisions
+        cost_collision_l = []
+        weights_grad_cost_l = []  # for guidance, the weights_cost_l are the gradient multipliers (after gradient clipping)
+        
+        collision_fields = self.task.get_collision_fields()
+        
+        for collision_field in collision_fields:
+            cost_collision_l.append(
+                CostCollision(
+                    self.robot, n_support_points,
+                    field=collision_field,
+                    sigma_coll=1.0,
                     tensor_args=self.tensor_args
                 )
-            ]
-            weights_grad_cost_l.append(self.weight_grad_cost_smoothness)
-            
-            # Composite cost
-            cost_func_list = [*cost_collision_l, *cost_smoothness_l]
-            cost_composite = CostComposite(
-                self.robot, 64, cost_func_list,
-                weights_cost_l=weights_grad_cost_l,
+            )
+            weights_grad_cost_l.append(weight_grad_cost_collision)
+
+        # Cost smoothness
+        cost_smoothness_l = [
+            CostGPTrajectory(
+                self.robot, n_support_points, dt, sigma_gp=1.0,
                 tensor_args=self.tensor_args
             )
-            
-            # Create MMD-style guide manager
-            guide_manager = FlowMatchingGuideManager(
-                dataset=self.dataset,
-                cost=cost_composite,
-                robot=self.robot,
-                clip_grad=True,
-                interpolate_trajectories_for_collision=True,
-                num_interpolated_points_for_collision=ceil(64 * self.factor_num_interpolated_points_for_collision),
-                tensor_args=self.tensor_args
-            )
-            
-            # Set the guide manager in the model
-            self.model.guide_manager = guide_manager
-            
-            print(f"Guidance system: using MMD-style autograd guidance with {len(cost_collision_l)} collision costs")
+        ]
+        weights_grad_cost_l.append(weight_grad_cost_smoothness)
 
-        except Exception as e:
-            print(f"Warning: Could not setup MMD-style guidance: {e}")
-            print(f"Falling back to no guidance")
-            self.model.guide_manager = None
+        ####### Cost composition
+        cost_func_list = [
+            *cost_collision_l,
+            *cost_smoothness_l,
+        ]
+        # A `*cost_constraints_l` will be added as "extra cost" and removed after each planning call.
 
-    def plan(self, 
-             start_state: torch.Tensor,
-             goal_state: torch.Tensor,
-             constraints_l=None,
-             agent_id: int = None,
-             **kwargs):
-        """
-        Main planning method.
-        Generates trajectories and evaluates them.
-        """
-        # 1. Set hard conditions for start and goal
-        # Convert to proper format and expand to full state dimension if needed
-        start_state = start_state.to(**self.tensor_args)
-        goal_state = goal_state.to(**self.tensor_args)
+        cost_composite = CostComposite(
+            self.robot, n_support_points, cost_func_list,
+            weights_cost_l=weights_grad_cost_l,
+            tensor_args=self.tensor_args
+        )
         
-        # Expand to full state dimension if needed (position -> position + velocity)
-        if start_state.shape[-1] == 2:
-            start_state = torch.cat([start_state, torch.zeros_like(start_state)], dim=-1)
-        if goal_state.shape[-1] == 2:
-            goal_state = torch.cat([goal_state, torch.zeros_like(goal_state)], dim=-1)
-            
-        self.start_state_pos = start_state.clone()
-        self.goal_state_pos = goal_state.clone()
-        hard_conds = {
-            0: self.start_state_pos,
-            -1: self.goal_state_pos
-        }
+        ####################################
+        # Store necessary attributes for planning (like MPD line 270-295)
+        self.start_state_pos = torch.clone(start_state_pos)
+        self.goal_state_pos = torch.clone(goal_state_pos)
+        self.context = context
+        self.hard_conds = hard_conds
+        self.n_support_points = n_support_points
+        self.dt = dt
+        self.num_samples = n_samples
+        self.dataset = dataset
+        self.results_dir = results_dir
+        self.n_flow_steps = n_flow_steps
+        self.sampling_method = sampling_method
+        self.factor_num_interpolated_points_for_collision = factor_num_interpolated_points_for_collision
+        
+        # Cache of previous call data
+        self.recent_call_data = PlannerOutput()
+        
+        print(f"FlowMatchingPlanner initialized successfully")
 
-        # 2. Add constraints to guide manager (MMD-style)
-        if constraints_l is not None and len(constraints_l) > 0:
-            if self.model.guide_manager is not None:
-                # Convert MultiPointConstraint to CostConstraint
-                cost_constraints_l = []
-                for c in constraints_l:
-                    cost_constraint = CostConstraint(
+    def __call__(self, start_state_pos, goal_state_pos, constraints_l=None, experience=None,
+                 *args, **kwargs):
+        """
+        Call the model with the given parameters .
+        :param start_state_pos: The start state of the robot.
+        :param goal_state_pos: The goal state of the robot.
+        :param constraints_l: A list of constraints.
+        :param experience: Previous path experience (unused for now).
+        """
+        # Check that the requested start and goal states are similar to the ones stored
+        if not torch.allclose(start_state_pos, self.start_state_pos):
+            raise ValueError("The start state is different from the one stored in the planner.")
+        if not torch.allclose(goal_state_pos, self.goal_state_pos):
+            raise ValueError("The goal state is different from the one stored in the planner.")
+
+        # Process the constraints
+        if constraints_l is not None:
+            print("Planning with " + str(len(constraints_l)) + " constraints.")
+        else:
+            print("Planning without constraints.")
+        
+
+        cost_constraints_l = []
+        if constraints_l is not None:
+            for c in constraints_l:
+                cost_constraints_l.append(
+                    CostConstraint(
                         self.robot,
-                        64,  # n_support_points
+                        self.n_support_points,
                         q_l=c.get_q_l(),
                         traj_range_l=c.get_t_range_l(),
                         radius_l=c.radius_l,
                         is_soft=c.is_soft,
                         tensor_args=self.tensor_args
                     )
-                    cost_constraints_l.append(cost_constraint)
-                
-                # Add to guide manager with appropriate weights
-                weights = [self.weight_grad_cost_soft_constraints if c.is_soft else 
-                          self.weight_grad_cost_constraints 
-                          for c in constraints_l]
-                self.model.guide_manager.add_extra_costs(cost_constraints_l, weights)
+                )
 
-        # 3. Run inference with constraints integrated
-        trajectories = self.model.run_inference(
-            context=self._build_context(),
-            hard_conds=hard_conds,
-            n_samples=kwargs.get('n_samples', self.n_samples),
-            horizon=64,  # from params
-            sampling_method=kwargs.get('sampling_method', self.default_sampling_method),
-        )
-        
-        # 4. Reset extra costs after planning
-        if constraints_l is not None and len(constraints_l) > 0:
-            if self.model.guide_manager is not None:
-                self.model.guide_manager.reset_extra_costs()
-
-        # 5. Evaluate trajectories
-        output = self._evaluate_trajectories_advanced(trajectories, constraints_l)
-        
-        return output
-
-    def _build_context(self):
-        """Build context for model inference"""
-        context = None
-        if hasattr(self.model, 'context_model') and self.model.context_model is not None:
-            context = dict()
-
-            # Add environment context
-            if hasattr(self, 'env') and self.env is not None:
-                try:
-                    env_features = self.env.get_sdf_batch()
-                    if env_features is not None:
-                        context['env'] = env_features.to(**self.tensor_args)
-                except:
-                    env_dim = getattr(self.model.context_model, 'env_dim', 32)
-                    context['env'] = torch.zeros(1, env_dim, **self.tensor_args)
-
-            # Add task context
-            if hasattr(self, 'task') and self.task is not None:
-                try:
-                    task_features = self.task.get_task_features()
-                    if task_features is not None:
-                        context['tasks'] = task_features.to(**self.tensor_args)
-                except:
-                    task_dim = getattr(self.model.context_model, 'task_dim', 32)
-                    context['tasks'] = torch.zeros(1, task_dim, **self.tensor_args)
-
-        return context
-
-
-        
-    def _evaluate_trajectories_advanced(self, trajectories, constraints_l):
-        """
-        Evaluates trajectories for environment collisions and costs, and filters by constraints.
-        This now combines environment collision checking with a final constraint check.
-        """
-        # 1. Check for collisions with static environment obstacles
-        trajs_final_coll, trajs_final_coll_idxs, trajs_final_free, trajs_final_free_idxs, _ = (
-            self.task.get_trajs_collision_and_free(trajectories, return_indices=True)
-        )
-
-        # 2. Further filter the collision-free trajectories by the dynamic inter-agent constraints
-        # This is a final safety check. Ideally, the guidance should handle this.
-        if trajs_final_free is not None and len(trajs_final_free) > 0:
-            trajs_final_free, trajs_final_free_idxs_after_constraint_check = self._filter_trajectories_by_constraints(
-                trajs_final_free, constraints_l
-            )
-            # We need to map the indices back to the original trajectory batch
-            if len(trajs_final_free_idxs_after_constraint_check) > 0:
-                trajs_final_free_idxs = trajs_final_free_idxs[trajs_final_free_idxs_after_constraint_check.long()]
+        # Carry out inference with the constraints. If there is no experience, inference from scratch.
+        with TimerCUDA() as timer_inference:
+            if experience is None:
+                trajs_normalized_iters, _, _ = self.run_constrained_inference(
+                    cost_constraints_l)  # Shape [B (n_samples), H, D]
+            # Otherwise, use the experience path as a seed for a local inference call.
             else:
-                trajs_final_free_idxs = torch.tensor([], dtype=torch.long, device=trajectories.device)
-        else:
-            trajs_final_free_idxs = torch.tensor([], dtype=torch.long, device=trajectories.device)
-        
-        print(f"Generated {len(trajectories)} trajectories, {len(trajs_final_free) if trajs_final_free is not None else 0} valid trajectories after filtering")
+                trajs_normalized_iters, _, _ = self.run_constrained_local_inference(cost_constraints_l, experience)
+        t_total = timer_inference.elapsed
 
-        # 3. Compute costs for the valid trajectories
+        # Un-normalize trajectory samples from the models
+        trajs_iters = self.dataset.unnormalize_trajectories(trajs_normalized_iters)
+
+        trajs_final = trajs_iters[-1]
+        trajs_final_coll, trajs_final_coll_idxs, trajs_final_free, trajs_final_free_idxs, _ = (
+            self.task.get_trajs_collision_and_free(trajs_final, return_indices=True))
+
+        # Compute best traj
         idx_best_traj = None
+        idx_best_free_traj = None
         cost_best_free_traj = None
-        cost_all = None
-        best_traj = None
         cost_smoothness = None
         cost_path_length = None
+        cost_all = None
+        variance_waypoint_trajs_final_free = None
         
-        if trajs_final_free is not None and len(trajs_final_free) > 0:
-            # Compute smoothness cost
-            if self.robot is not None:
-                try:
-                    cost_smoothness = compute_smoothness(trajs_final_free, self.robot)
-                    cost_path_length = compute_path_length(trajs_final_free, self.robot)
-                except:
-                    # Fallback to simple metrics
-                    cost_smoothness = self._compute_simple_smoothness(trajs_final_free)
-                    cost_path_length = self._compute_simple_path_length(trajs_final_free)
-            else:
-                cost_smoothness = self._compute_simple_smoothness(trajs_final_free)
-                cost_path_length = self._compute_simple_path_length(trajs_final_free)
-            
+        if trajs_final_free is not None:
+            cost_smoothness = compute_smoothness(trajs_final_free, self.robot)
             print(f'cost smoothness: {cost_smoothness.mean():.4f}, {cost_smoothness.std():.4f}')
+
+            cost_path_length = compute_path_length(trajs_final_free, self.robot)
             print(f'cost path length: {cost_path_length.mean():.4f}, {cost_path_length.std():.4f}')
-            
-            # Compute best trajectory (like MMD)
+
+            # Compute best trajectory.
             cost_all = cost_path_length + cost_smoothness
-            idx_best_traj = torch.argmin(cost_all).item()
-            best_traj = trajs_final_free[idx_best_traj]
+            idx_best_free_traj = torch.argmin(cost_all).item()
+            idx_best_traj = trajs_final_free_idxs[idx_best_free_traj]
             cost_best_free_traj = torch.min(cost_all).item()
             print(f'cost best: {cost_best_free_traj:.3f}')
-                
-        # Create output (using correct PlannerOutput field names)
-        output = PlannerOutput()
-        output.trajs_final = trajectories
-        output.trajs_final_coll = trajs_final_coll
-        output.trajs_final_coll_idxs = trajs_final_coll_idxs
-        output.trajs_final_coll_free = trajs_final_free
-        output.trajs_final_free_idxs = trajs_final_free_idxs
-        output.path_len_coll_free = cost_path_length
-        output.smoothness_coll_free = cost_smoothness
-        output.best_traj = best_traj
-        output.idx_best_traj = idx_best_traj
-        output.t_total = 0.0
+
+            variance_waypoint_trajs_final_free = compute_variance_waypoints(trajs_final_free, self.robot)
+
+        self.recent_call_data = PlannerOutput()
+        self.recent_call_data.trajs_iters = trajs_iters
+        self.recent_call_data.trajs_final = trajs_final
+        self.recent_call_data.trajs_final_coll = trajs_final_coll
+        self.recent_call_data.trajs_final_coll_idxs = trajs_final_coll_idxs
+        self.recent_call_data.trajs_final_free = trajs_final_free  # Shape [B, H, D]
+        self.recent_call_data.t_total = t_total
+        self.recent_call_data.trajs_final_free_idxs = trajs_final_free_idxs  # Shape [B]
+        self.recent_call_data.idx_best_traj = idx_best_traj
+        self.recent_call_data.idx_best_free_traj = idx_best_free_traj
+        self.recent_call_data.cost_best_free_traj = cost_best_free_traj
+        self.recent_call_data.cost_smoothness = cost_smoothness
+        self.recent_call_data.cost_path_length = cost_path_length
+        self.recent_call_data.cost_all = cost_all
+        self.recent_call_data.variance_waypoint_trajs_final_free = variance_waypoint_trajs_final_free
+        self.recent_call_data.constraints_l = constraints_l
+
+       # Smooth the trajectories in trajs_final.
+        if self.recent_call_data.trajs_final is not None:
+            self.recent_call_data.trajs_final = smooth_trajs(self.recent_call_data.trajs_final)
+
+        return self.recent_call_data
+
+
+    def run_constrained_inference(self, cost_constraints_l: List):
+        # Sample trajectories with flow matching model (no guidance during generation)
+        with TimerCUDA() as timer_model_sampling:
+            trajs_normalized = self.model.run_inference(
+                self.context, self.hard_conds,
+                n_samples=self.num_samples, 
+                horizon=self.n_support_points,
+                return_chain=False,  # FM is deterministic, no chain
+                sampling_method=self.sampling_method,
+            )
+        t_model_sampling = timer_model_sampling.elapsed
+        print(f't_model_sampling: {t_model_sampling:.3f} sec')
+
+        # Wrap in an extra dimension to match MPD's return format (iters dimension)
+        trajs_normalized_iters = trajs_normalized.unsqueeze(0)  # [1, B, H, D]
+
+        return trajs_normalized_iters, t_model_sampling, 0.0
+
+    def run_constrained_local_inference(self, cost_constraints_l: List, experience: PathBatchExperience):
+        """
+        Run flow matching local inference with experience (matching MPD's run_constrained_local_inference).
+        Uses the model's run_local_inference to refine existing trajectories from experience.
         
-        # Store additional MMD-style metrics in debug_info
-        if output.debug_info is None:
-            output.debug_info = {}
-        output.debug_info['cost_best_free_traj'] = cost_best_free_traj
-        output.debug_info['cost_all'] = cost_all
+        Args:
+            cost_constraints_l: List of CostConstraint objects (for compatibility with MPD)
+            experience: PathBatchExperience containing previous paths to refine
         
-        return output
-    
-    def _filter_trajectories_by_constraints(self, trajectories, constraints_l):
-        """Filter trajectories based on constraints (this is now a final safety check)"""
-        if constraints_l is None or len(constraints_l) == 0:
-            print("No constraints - all trajectories valid")
-            return trajectories, torch.arange(trajectories.shape[0], device=trajectories.device)
-        
-        print(f"Filtering with {len(constraints_l)} constraints")
-        
-        # Debug: Print constraint details
-        for i, constraint in enumerate(constraints_l):
-            if hasattr(constraint, 'q_l') and hasattr(constraint, 't_range_l') and hasattr(constraint, 'radius_l'):
-                print(f"  Constraint {i}: {len(constraint.q_l)} points, radius={constraint.radius_l[0]:.4f}")
-                if len(constraint.q_l) > 0:
-                    print(f"    First point: {constraint.q_l[0][:2]}, time range: {constraint.t_range_l[0]}")
-        
-        trajs_free_idxs = []
-        
-        for traj_idx in range(trajectories.shape[0]):
-            traj = trajectories[traj_idx]
-            is_valid = True
-            
-            # Check each constraint
-            for constraint in constraints_l:
-                if hasattr(constraint, 'q_l') and hasattr(constraint, 't_range_l') and hasattr(constraint, 'radius_l'):
-                    # MultiPointConstraint: check discrete collision points
-                    for q, t_range, radius in zip(constraint.q_l, constraint.t_range_l, constraint.radius_l):
-                        for t in range(max(0, t_range[0]), min(len(traj), t_range[1] + 1)):
-                            if t < len(traj):
-                                traj_pos = traj[t, :2]  # Get position
-                                constraint_pos = q[:2] if len(q) > 2 else q
-                                dist = torch.norm(traj_pos - constraint_pos)
-                                if dist < radius:
-                                    is_valid = False
-                                    break
-                        if not is_valid:
-                            break
-                if not is_valid:
-                    break
-            
-            if is_valid:
-                trajs_free_idxs.append(traj_idx)
-        
-        trajs_free_idxs = torch.tensor(trajs_free_idxs, device=trajectories.device)
-        if len(trajs_free_idxs) > 0:
-            trajs_free = trajectories[trajs_free_idxs]
-        else:
-            trajs_free = torch.empty((0,) + trajectories.shape[1:], device=trajectories.device)
-        
-        return trajs_free, trajs_free_idxs
+        Returns:
+            trajs_normalized_iters: Tensor of shape [1, B, H, D] (single iteration for FM)
+            t_model_sampling: Time taken for sampling
+            t_post_guide: 0.0 (no post-diffusion guidance for FM)
+        """
+        # Call model's run_local_inference to refine trajectories from experience
+        with TimerCUDA() as timer_model_sampling:
+            trajs_normalized = self.model.run_local_inference(
+                seed_trajectory_b=experience.path_b,
+                context=self.context,
+                n_denoising_steps=20,  # Number of refinement steps
+                hard_conds=self.hard_conds,
+                n_samples=self.num_samples,
+                return_chain=False,
+            )
+        t_model_sampling = timer_model_sampling.elapsed
+        print(f't_local_model_sampling: {t_model_sampling:.3f} sec')
 
-    def _compute_simple_smoothness(self, trajectories):
-        """Compute simple smoothness metric"""
-        if trajectories.shape[1] > 2:
-            pos_trajs = trajectories[:, :, :2]
-            pos_diff = torch.diff(pos_trajs, dim=1)
-            accel = torch.diff(pos_diff, dim=1)
-            smoothness = torch.mean(torch.norm(accel, dim=-1), dim=-1)
-        else:
-            smoothness = torch.zeros(len(trajectories), **self.tensor_args)
-        return smoothness
+        # Wrap in an extra dimension to match MPD's return format (iters dimension)
+        trajs_normalized_iters = trajs_normalized.unsqueeze(0)  # [1, B, H, D]
 
-    def _compute_simple_path_length(self, trajectories):
-        """Compute simple path length metric"""
-        pos_trajs = trajectories[:, :, :2]
-        path_length = torch.sqrt(torch.sum(torch.diff(pos_trajs, dim=1) ** 2, dim=-1)).sum(dim=-1)
-        return path_length
-
-    def __call__(self,
-                 start_state_pos: torch.Tensor,
-                 goal_state_pos: torch.Tensor,
-                 constraints_l=None,
-                 experience: PathBatchExperience = None,
-                 **kwargs) -> PlannerOutput:
-        """Interface compatible with other planners"""
-        return self.plan(start_state_pos, goal_state_pos, constraints_l=constraints_l, **kwargs)
+        return trajs_normalized_iters, t_model_sampling, 0.0
 
 
-class FlowMatchingEnsemble(FlowMatchingPlanner):
-    """Ensemble version of FlowMatchingPlanner"""
-
-    def __init__(self, n_ensemble: int = 3, **kwargs):
-        super().__init__(**kwargs)
-        self.n_ensemble = n_ensemble
-        print(f"FlowMatchingEnsemble initialized with {n_ensemble} ensemble members")
-    
-    def plan(self, start_state: torch.Tensor, goal_state: torch.Tensor, **kwargs) -> PlannerOutput:
-        """Plan using ensemble and return best result"""
-        best_result = None
-        best_score = float('inf')
-
-        for i in range(self.n_ensemble):
-            result = super().plan(start_state, goal_state, **kwargs)
-
-            if result.trajs_final_coll_free is not None and len(result.trajs_final_coll_free) > 0:
-                score = torch.min(result.path_len_coll_free).item()
-            else:
-                score = float('inf')
-
-            if score < best_score:
-                best_score = score
-                best_result = result
-
-            if self.debug:
-                print(f"Ensemble member {i+1}/{self.n_ensemble}: score={score:.3f}")
-
-        return best_result if best_result is not None else result 

@@ -34,15 +34,17 @@ import concurrent.futures
 
 # Project imports.
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer, create_fig_and_axes
-from mmd.common.conflicts import VertexConflict, Conflict, PointConflict, EdgeConflict
-from mmd.common.constraints import MultiPointConstraint, Constraint
-from mmd.common.conflict_conversion import convert_conflicts_to_constraints
-from mmd.common.experiences import PathExperience, PathBatchExperience
-from mmd.common.pretty_print import *
-from mmd.common import densify_trajs, smooth_trajs, is_multi_agent_start_goal_states_valid, global_pad_paths
-from mmd.config import MMDParams as params
-from mmd.common.experiments import TrialSuccessStatus
-from mmd.planners.single_agent import MPD
+from mmf.common.conflicts import VertexConflict, Conflict, PointConflict, EdgeConflict
+from mmf.common.constraints import MultiPointConstraint, Constraint
+from mmf.common.conflict_conversion import convert_conflicts_to_constraints
+from mmf.common.experiences import PathExperience, PathBatchExperience
+from mmf.common.pretty_print import *
+from mmf.common import densify_trajs, smooth_trajs, is_multi_agent_start_goal_states_valid, global_pad_paths
+from mmf.config.mmf_params import MMFParams as params
+from mmf.common.experiments import TrialSuccessStatus
+from mmf.planners.single_agent.flow_matching_planner import (
+    FlowMatchingPlanner,
+)
 
 """
 Some comments:

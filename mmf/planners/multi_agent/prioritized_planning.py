@@ -1,7 +1,6 @@
 """
-Prioritized Planning (PP) with MMF+PP TTC-based collision avoidance
-(Updated: uses vector field priorities and TTC avoidance)
-License: MIT (c) 2024 Yorai Shaoul
+Prioritized Planning (PP) with MMF+PP 
+License: MIT (c) 2024 Amath Sow
 """
 # Standard imports.
 import os
@@ -35,7 +34,7 @@ RESET = '\033[0m'
 
 class PrioritizedPlanning:
     """
-    Prioritized Planning (PP) algorithm with vector field priorities and TTC-based collision avoidance.
+    Prioritized Planning (PP) algorithm.
     """
     def __init__(self, low_level_planner_l,
                  start_l: List[torch.Tensor],
@@ -130,11 +129,11 @@ class PrioritizedPlanning:
 
     
     # ---------------------------
-    # Classic PP (unchanged API)
+    # PP Planner
     # ---------------------------
     def plan(self, runtime_limit=1000, **kwargs):
         """
-        Plan a path from start to goal using discrete MMF+PP (same approach as MMD+PP).
+        Plan a path from start to goal using discrete MMF+PP.
         Sequential constraint accumulation: Agent 0 has 0 constraints, Agent 1 has 1 constraint, etc.
         """
         startt = time.time()
@@ -143,14 +142,10 @@ class PrioritizedPlanning:
         # Empty root node to store planned paths
         root = SearchState([], [])
         
-        print(f"Planning {len(self.low_level_planner_l)} agents with discrete MMF+PP approach...")
-        
         # Plan agents sequentially with increasing constraints
         for i in range(len(self.low_level_planner_l)):
             # Create constraints from previously planned agents (discrete approach)
             constraint_l = self.create_soft_constraints_from_other_agents_paths(root, agent_id=i)
-            
-            print(f"Planning with {len(constraint_l)} constraints.")
             
             # Make constraints hard for priority-based planning
             for c in constraint_l:
@@ -165,7 +160,7 @@ class PrioritizedPlanning:
                 self.start_state_pos_l[i],
                 self.goal_state_pos_l[i],
                 constraints_l=constraint_l,
-                **kwargs  # Pass through additional arguments like guidance parameters
+                **kwargs
             )
             # Check for failure BEFORE updating any state
             if planner_output.trajs_final_free_idxs.shape[0] == 0:
@@ -238,6 +233,7 @@ class PrioritizedPlanning:
                 for t_other_agent in range(0, len(best_path_other_agent), 1):
                     t_agent = t_other_agent + self.start_time_l[agent_id_other] - self.start_time_l[agent_id]
                     # The last timestep index for this agent is the length of its path - 1.
+                    T_agent = len(state.path_bl[agent_id_other][0]) - 1
                     if agent_id >= len(state.path_bl):
                         T_agent = len(best_path_other_agent) - 1
                     else:
@@ -254,78 +250,31 @@ class PrioritizedPlanning:
             agent_constraint_l.append(soft_constraint)
         return agent_constraint_l
 
-    def compute_vector_field_priorities(self, planned_trajectories: List[torch.Tensor], 
-                                        current_agent_id: int) -> List[float]:
-        """
-        Compute dynamic priorities using vector field approach
-        
-        Args:
-            planned_trajectories: list of already planned trajectories
-            current_agent_id: current agent to compute priority for
-            
-        Returns:
-            List of priorities for all agents
-        """
-        priorities = []
-        robot_radius = getattr(params, 'robot_planar_disk_radius', 0.05)
-        
-        # Get current positions of all agents
-        current_positions = []
-        for agent_id in range(self.num_agents):
-            if agent_id < len(planned_trajectories):
-                # Use current position from planned trajectory
-                current_positions.append(planned_trajectories[agent_id][0, :2])
-            else:
-                # Use start position for not-yet-planned agents
-                current_positions.append(self.start_state_pos_l[agent_id][:2])
-        
-        # Get goal positions
-        goal_positions = [goal[:2] for goal in self.goal_state_pos_l]
-        
-        # Compute priorities for each agent
-        for agent_id in range(self.num_agents):
-            # 1. Goal-directed component (inverse of distance to goal)
-            goal_dist = torch.norm(goal_positions[agent_id] - current_positions[agent_id])
-            goal_priority = 1.0 / (goal_dist + 0.1)  # Add small epsilon to avoid division by zero
-            
-            # 2. Congestion-avoidance component
-            congestion_priority = 0.0
-            for other_id in range(self.num_agents):
-                if other_id != agent_id:
-                    dist = torch.norm(current_positions[agent_id] - current_positions[other_id])
-                    if dist < 5.0 * robot_radius:  # Only consider nearby agents
-                        congestion_priority += 1.0 / (dist + 0.1)
-            congestion_priority = -congestion_priority  # Negative because we want to avoid congestion
-            
-            # 3. Critical-area component (simplified - assume no critical areas for now)
-            critical_priority = 0.0
-            
-            # Combined priority
-            priority = 0.5 * goal_priority + 0.3 * congestion_priority + 0.2 * critical_priority
-            priorities.append(priority.item())
-        
-        return priorities
     
     
 
     def get_conflicts(self, state: SearchState) -> List[Conflict]:
         """
-        Find conflicts between paths (classic discrete PP).
+        Find conflicts between paths.
         """
         best_path_l = [state.path_bl[i][ix_best_path_in_batch].squeeze(0) for i, ix_best_path_in_batch in
                        enumerate(state.ix_best_path_in_batch_l)]
+        # Pad the paths to make them all the same lenght. Different agents may have different start times, accomodate that.
         best_path_l = global_pad_paths(best_path_l, self.start_time_l)
+        
         paths_pos_l = [self.reference_robot.get_position(path) for path in best_path_l]
         if len(paths_pos_l) == 0:
             return []
-        max_t = max([len(path) for path in paths_pos_l])
+        max_t = max([len(path) for path in paths_pos_l]) # This should be the same for all agents
         conflicts = []
         densification_factor = 1
         paths_pos_l_dense = densify_trajs(paths_pos_l, densification_factor)
         for t in range(max_t):
+            # check all robots positions at [t * densification_factor, (t + 1) * densification_factor].
             for t_dense in range(t * densification_factor, (t + 1) * densification_factor):
                 positions_dense = [path[t_dense] if len(path) > t_dense else path[-1] for path in paths_pos_l_dense]
                 positions_dense = torch.stack(positions_dense)  # ..., n_robots, q_dim
+                # Find collisions
                 collisions_pairwise, _ = self.reference_robot.check_rr_collisions(positions_dense)
                 if torch.any(collisions_pairwise):
                     num_agents = positions_dense.shape[0]
@@ -336,6 +285,8 @@ class PrioritizedPlanning:
                                 t_a_dense = t_dense if len(paths_pos_l_dense[agent_id_a]) > t_dense else len(paths_pos_l_dense[agent_id_a]) - 1
                                 t_b = t if len(paths_pos_l[agent_id_b]) > t else len(paths_pos_l[agent_id_b]) - 1
                                 t_b_dense = t_dense if len(paths_pos_l_dense[agent_id_b]) > t_dense else len(paths_pos_l_dense[agent_id_b]) - 1
+                                # We set the conflict to happen at the beginning of the interpolated time interval,
+                                # but use the interpolated states.
                                 conflicts.append(
                                     VertexConflict([agent_id_a, agent_id_b],
                                                    [

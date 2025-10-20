@@ -239,6 +239,103 @@ class FlowMatchingGuideManager(nn.Module):
         else:
             return grad
 
+    # -----------------------------
+    # Embedded constraint drift API
+    # -----------------------------
+    def set_active_constraints(self, constraints_l):
+        """Set active MultiPointConstraint list for fast drift computation."""
+        self._active_constraints = constraints_l or []
+        # Precompute per-timestep buckets for speed
+        per_t = {}
+        for c in self._active_constraints:
+            if isinstance(c, MultiPointConstraint):
+                q_l = c.q_l
+                t_range_l = c.t_range_l
+                radius_l = getattr(c, 'radius_l', None)
+                for idx, q in enumerate(q_l):
+                    tr = t_range_l[idx] if idx < len(t_range_l) else t_range_l[-1]
+                    t_from, t_to = tr
+                    r = None
+                    if radius_l is not None and idx < len(radius_l):
+                        r = float(radius_l[idx])
+                    for t in range(int(t_from), int(t_to)):
+                        if t not in per_t:
+                            per_t[t] = []
+                        per_t[t].append((q.detach().to(**self.tensor_args), r))
+        self._active_constraints_per_t = per_t
+
+    def reset_active_constraints(self):
+        self._active_constraints = []
+        self._active_constraints_per_t = {}
+
+    def compute_constraint_drift(self, x, t_scalar):
+        """
+        Fast, analytic drift field for constraints.
+        x: (B, H, D)
+        t_scalar: float in [0,1]
+        Returns drift shaped like x (or None if no constraints).
+        """
+        if not hasattr(self, '_active_constraints_per_t'):
+            return None
+        if not getattr(params, 'embedded_constraint_drift', False):
+            return None
+        H = x.shape[1]
+        t_idx = int(t_scalar * (H - 1) + 1e-6)
+        if t_idx not in self._active_constraints_per_t:
+            return torch.zeros_like(x)
+
+        # Schedules and scales
+        scale = getattr(params, 'constraint_drift_scale', 0.2)
+        start_frac = getattr(params, 'constraint_drift_start_fraction', 0.3)
+        stride = getattr(params, 'constraint_drift_stride', 1)
+        if t_idx < int(start_frac * (H - 1)):
+            return torch.zeros_like(x)
+        if (t_idx % max(1, stride)) != 0:
+            return torch.zeros_like(x)
+
+        device = x.device
+        B = x.shape[0]
+        drift = torch.zeros_like(x)
+        x_pos = x[..., :2]
+        constraints = self._active_constraints_per_t.get(t_idx, [])
+        if len(constraints) == 0:
+            return torch.zeros_like(x)
+
+        # Aggregate smooth radial repulsion at this timestep
+        x_t = x_pos[:, t_idx, :]
+        grad_pos_t = torch.zeros((B, 2), device=device, dtype=x.dtype)
+        num_active = 0
+        for (q, r) in constraints:
+            r_eff = r if r is not None else 2.0 * getattr(params, 'robot_planar_disk_radius', 0.1)
+            diff = x_t - q.unsqueeze(0)
+            dist = torch.norm(diff + 1e-9, dim=-1, keepdim=True)
+            direction = diff / (dist + 1e-6)
+            # Softer, more gradual falloff
+            strength = torch.exp(-0.5 * (dist / (r_eff * 1.5)) ** 2) * r_eff * 0.5
+            mask = (dist < r_eff * 3.0).float()  # Wider influence zone
+            grad_pos_t = grad_pos_t + (mask * strength * direction).squeeze(-1)
+            if mask.sum() > 0:
+                num_active += 1
+        
+        # Debug output (only first few times)
+        if not hasattr(self, '_drift_debug_count'):
+            self._drift_debug_count = 0
+        if self._drift_debug_count < 3 and num_active > 0:
+            print(f"[Drift] t={t_scalar:.2f}, t_idx={t_idx}, {num_active}/{len(constraints)} active constraints, scale={scale}")
+            self._drift_debug_count += 1
+
+        # Insert only at the active timestep; keep others zero
+        drift[:, t_idx, :2] = scale * grad_pos_t
+        # Preserve hard endpoints
+        drift[:, 0, :] = 0.0
+        drift[:, -1, :] = 0.0
+        # Clip
+        max_norm = 1.0
+        norm = torch.linalg.norm(drift.reshape(B, -1), dim=-1, keepdims=True) + 1e-6
+        clip_ratio = torch.clamp(norm, 0., max_norm) / norm
+        drift = (clip_ratio.view(B, 1, 1) * drift)
+        return drift
+
 
 def create_default_guide_manager(env=None, robot=None, goal_state=None, dataset=None,
                                  n_support_points=64,
