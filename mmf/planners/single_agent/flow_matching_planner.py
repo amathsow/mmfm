@@ -27,6 +27,7 @@ from torch_robotics.trajectory.utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 
 from mp_baselines.planners.costs.cost_functions import CostCollision, CostComposite, CostGPTrajectory, CostConstraint, CostMaxVelocity
+from mmf.models.flow_matching.flow_matching_guides import FlowMatchingGuideManager
 
 
 class FlowMatchingPlanner(SingleAgentPlanner):
@@ -54,7 +55,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                  planner_alg: str = 'flow_matching',
                  device: str = 'cuda',
                  tensor_args: dict = None,
-                 use_guidance: bool = False,
+                 use_guidance: bool = True,
                  sampling_method: str = 'rkf45',
                  results_dir: str = None,  
                  **kwargs):
@@ -113,7 +114,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         flow_matching_configs = dict(
             n_flow_steps=n_flow_steps,
             sigma_min=args.get('sigma_min', 1e-4),
-            loss_type=args.get('loss_type', 'flow_matching'),
+            loss_type=args.get('loss_type', 'optimal_transport'),
         )
         
         # UNet configs
@@ -159,23 +160,50 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         self.model = flow_matching_model    
         
         freeze_torch_model_params(self.model)
-        self.model = torch.compile(self.model)
+        # Warmup BEFORE compilation to ensure stable numerical behavior
         
+        self.model = torch.compile(self.model) 
+        self.model.warmup(horizon=n_support_points, device=self.device)
+         ####################################
+        # If the args specify a test start and goal, use those.
+        if start_state_pos is not None and goal_state_pos is not None:
+            print(f'start_state_pos: {start_state_pos}')
+            print(f'goal_state_pos: {goal_state_pos}')
+        else:
+            # Random initial and final positions
+            n_tries = 100
+            start_state_pos, goal_state_pos = None, None
+            for _ in range(n_tries):
+                q_free = task.random_coll_free_q(n_samples=2)
+                start_state_pos = q_free[0]
+                goal_state_pos = q_free[1]
+
+                if torch.linalg.norm(start_state_pos - goal_state_pos) > dataset.threshold_start_goal_pos:
+                    break
+
+        if start_state_pos is None or goal_state_pos is None:
+            raise ValueError(f"No collision free configuration was found\n"
+                             f"start_state_pos: {start_state_pos}\n"
+                             f"goal_state_pos:  {goal_state_pos}\n") 
+
         ####################################
-        # Run motion planning inference setup (MPD line 205)
+        # Run motion planning inference setup 
         
         ########
-        # Normalize start and goal positions (MPD line 208)
+        # Normalize start and goal positions 
         hard_conds = dataset.get_hard_conditions(torch.vstack((start_state_pos, goal_state_pos)), normalize=True)
         context = None
         
         ########
-        # Set up the planning costs (MPD line 213)
+        # Set up the planning costs 
         # Cost collisions
         cost_collision_l = []
         weights_grad_cost_l = []  # for guidance, the weights_cost_l are the gradient multipliers (after gradient clipping)
         
-        collision_fields = self.task.get_collision_fields()
+        if params.use_guide_on_extra_objects_only:
+            collision_fields = self.task.get_collision_fields_extra_objects()
+        else:
+            collision_fields = self.task.get_collision_fields()
         
         for collision_field in collision_fields:
             cost_collision_l.append(
@@ -210,8 +238,22 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             tensor_args=self.tensor_args
         )
         
+        ########
+        # Guiding manager 
+        guide = FlowMatchingGuideManager(
+            dataset=dataset,
+            cost=cost_composite,
+            clip_grad=True,
+            interpolate_trajectories_for_collision=True,
+            num_interpolated_points_for_collision=ceil(n_support_points * factor_num_interpolated_points_for_collision),
+            tensor_args=self.tensor_args,
+        )
+        
+        
+        t_start_guide = ceil(start_guide_fraction * n_flow_steps)
+        
         ####################################
-        # Store necessary attributes for planning (like MPD line 270-295)
+        # Store necessary attributes for planning 
         self.start_state_pos = torch.clone(start_state_pos)
         self.goal_state_pos = torch.clone(goal_state_pos)
         self.context = context
@@ -219,18 +261,20 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         self.n_support_points = n_support_points
         self.dt = dt
         self.num_samples = n_samples
-        self.dataset = dataset
+        # self.dataset, self.task, self.robot already set at lines 98-101
         self.results_dir = results_dir
         self.n_flow_steps = n_flow_steps
         self.sampling_method = sampling_method
-        self.factor_num_interpolated_points_for_collision = factor_num_interpolated_points_for_collision
+        self.t_start_guide = t_start_guide
+        self.n_guide_steps = n_guide_steps
+        self.guide = guide
         
         # Cache of previous call data
         self.recent_call_data = PlannerOutput()
         
         print(f"FlowMatchingPlanner initialized successfully")
 
-    def __call__(self, start_state_pos, goal_state_pos, constraints_l=None, experience=None,
+    def __call__(self, start_state_pos, goal_state_pos, constraints_l=None, experience: PathBatchExperience = None,
                  *args, **kwargs):
         """
         Call the model with the given parameters .
@@ -285,13 +329,13 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             self.task.get_trajs_collision_and_free(trajs_final, return_indices=True))
 
         # Compute best traj
-        idx_best_traj = None
-        idx_best_free_traj = None
-        cost_best_free_traj = None
-        cost_smoothness = None
-        cost_path_length = None
-        cost_all = None
-        variance_waypoint_trajs_final_free = None
+        idx_best_traj = None  # Index of the best trajectory in the list of all trajectories (trajs_final).
+        idx_best_free_traj = None  # Index of the best trajectory in the list of all free trajs (trajs_final_free).
+        cost_best_free_traj = None  # Cost of the best trajectory.
+        cost_smoothness = None  # Cost of smoothness for all free trajectories.
+        cost_path_length = None  # Cost of path length for all free trajectories.
+        cost_all = None  # Cost of all factors for all free trajectories. This is a combination of some costs.
+        variance_waypoint_trajs_final_free = None  # Variance of waypoints for all free trajectories.
         
         if trajs_final_free is not None:
             cost_smoothness = compute_smoothness(trajs_final_free, self.robot)
@@ -333,18 +377,27 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         return self.recent_call_data
 
 
-    def run_constrained_inference(self, cost_constraints_l: List):
-        # Sample trajectories with flow matching model (no guidance during generation)
+    def run_constrained_inference(self, cost_constraints_l: List[CostConstraint]):
+        # Add these cost factors, alongside their weights as specified, to the `guide` object of the model.
+        self.guide.add_extra_costs(cost_constraints_l,
+                                   [self.weight_grad_cost_soft_constraints if c.is_soft else
+                                    self.weight_grad_cost_constraints
+                                    for c in cost_constraints_l])
+        
+        # Sample trajectories with flow matching model
         with TimerCUDA() as timer_model_sampling:
             trajs_normalized = self.model.run_inference(
                 self.context, self.hard_conds,
                 n_samples=self.num_samples, 
                 horizon=self.n_support_points,
-                return_chain=False,  # FM is deterministic, no chain
+                return_chain=False,  
                 sampling_method=self.sampling_method,
             )
         t_model_sampling = timer_model_sampling.elapsed
         print(f't_model_sampling: {t_model_sampling:.3f} sec')
+
+        # Remove the extra cost (matching MPD line 456)
+        self.guide.reset_extra_costs()
 
         # Wrap in an extra dimension to match MPD's return format (iters dimension)
         trajs_normalized_iters = trajs_normalized.unsqueeze(0)  # [1, B, H, D]
@@ -352,31 +405,27 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         return trajs_normalized_iters, t_model_sampling, 0.0
 
     def run_constrained_local_inference(self, cost_constraints_l: List, experience: PathBatchExperience):
-        """
-        Run flow matching local inference with experience (matching MPD's run_constrained_local_inference).
-        Uses the model's run_local_inference to refine existing trajectories from experience.
+        # Add these cost factors, alongside their weights as specified, to the `guide` object of the model.
+        self.guide.add_extra_costs(cost_constraints_l,
+                                   [self.weight_grad_cost_soft_constraints if c.is_soft else
+                                    self.weight_grad_cost_constraints
+                                    for c in cost_constraints_l])
         
-        Args:
-            cost_constraints_l: List of CostConstraint objects (for compatibility with MPD)
-            experience: PathBatchExperience containing previous paths to refine
-        
-        Returns:
-            trajs_normalized_iters: Tensor of shape [1, B, H, D] (single iteration for FM)
-            t_model_sampling: Time taken for sampling
-            t_post_guide: 0.0 (no post-diffusion guidance for FM)
-        """
         # Call model's run_local_inference to refine trajectories from experience
         with TimerCUDA() as timer_model_sampling:
             trajs_normalized = self.model.run_local_inference(
                 seed_trajectory_b=experience.path_b,
                 context=self.context,
-                n_denoising_steps=20,  # Number of refinement steps
+                n_denoising_steps=20,  # NOTE: Misnomer from diffusion - actually n_refinement_steps for FM
                 hard_conds=self.hard_conds,
                 n_samples=self.num_samples,
                 return_chain=False,
             )
         t_model_sampling = timer_model_sampling.elapsed
         print(f't_local_model_sampling: {t_model_sampling:.3f} sec')
+
+        # Remove the extra cost (matching MPD line 506)
+        self.guide.reset_extra_costs()
 
         # Wrap in an extra dimension to match MPD's return format (iters dimension)
         trajs_normalized_iters = trajs_normalized.unsqueeze(0)  # [1, B, H, D]

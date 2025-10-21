@@ -9,10 +9,10 @@ class MMFParams:
     n_samples = 64 
     horizon = 64  # Number of steps in the trajectory.
     n_flow_steps = 25  # Number of ODE integration steps
-    n_guide_steps = 0   # Disable iterative guidance for FM
+    n_guide_steps = 20   
     # Standardize name used across codebase
-    start_guide_fraction = 0.8  # Same as MMD  
-    trajectory_duration = 5.0  # Same as MMD
+    start_guide_fraction = 0.5  
+    trajectory_duration = 5.0  
     device = 'cuda'
     debug = True
     seed = 18
@@ -20,19 +20,19 @@ class MMFParams:
     results_dir = 'results/'
     trained_models_dir = 'mmf_trained_models/'
     
-    use_guidance= False
+    use_guidance= True
     
 
     
     # Cost weights (for evaluation/filtering only, not guidance)
-    weight_grad_cost_collision = 2e-2  # 0.02 (same as MMD)
-    weight_grad_cost_smoothness = 8e-2  # 0.08 (same as MMD)  
-    weight_grad_cost_constraints = 2e-1  # 0.2 (same as MMD)
-    weight_grad_cost_soft_constraints = 2e-2  # 0.02 (same as MMD)
+    weight_grad_cost_collision = 2e-2
+    weight_grad_cost_smoothness = 8e-2
+    weight_grad_cost_constraints = 2e-1
+    weight_grad_cost_soft_constraints = 2e-2
 
     # Multi-agent planning parameters
-    vertex_constraint_radius = robot_planar_disk_radius * 2.4  # Slightly tighter than MMD
-    factor_num_interpolated_points_for_collision = 1.5 # Important for collision checking in-between waypoints
+    vertex_constraint_radius = robot_planar_disk_radius * 2.4  
+    factor_num_interpolated_points_for_collision = 1.5 
     
 
 

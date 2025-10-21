@@ -251,7 +251,7 @@ class FlowMatchingModel(nn.Module, ABC):
         # Start from random noise (this gets transformed into smooth trajectories)
         x = torch.randn(n_samples, horizon, self.state_dim, device=device)
         
-        # Apply hard conditioning initially (like MMD line 195)
+        # Apply hard conditioning initially
         x = self._apply_hard_conditioning(x, hard_conds)
         
         # Choose ODE integration method
@@ -443,7 +443,7 @@ class FlowMatchingModel(nn.Module, ABC):
         )
         
         if return_chain:
-            # Wrap in list for compatibility (like MMD, but FM only has 1 step)
+            # Wrap in list for compatibility 
             return trajectories.unsqueeze(0)  # [1, n_samples, horizon, state_dim]
         else:
             return trajectories  # [n_samples, horizon, state_dim]
@@ -695,3 +695,10 @@ class FlowMatchingModel(nn.Module, ABC):
         loss = mse_loss + 0.1 * straightness_reg
         
         return loss 
+
+    @torch.no_grad()
+    def warmup(self, horizon=64, device='cuda'):
+        shape = (2, horizon, self.state_dim)
+        x = torch.randn(shape, device=device)
+        t = make_timesteps(2, 1, device)
+        self.model(x, t, context=None)
