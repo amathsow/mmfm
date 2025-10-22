@@ -110,11 +110,15 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         ####################################
         # Load Flow Matching model (matching MPD approach from line 149)
         
-        # Flow matching configs
+        # Flow matching configs (must include guidance parameters!)
         flow_matching_configs = dict(
             n_flow_steps=n_flow_steps,
             sigma_min=args.get('sigma_min', 1e-4),
             loss_type=args.get('loss_type', 'optimal_transport'),
+            # Guidance parameters (critical!)
+            use_guidance=True,
+            n_guide_steps=n_guide_steps,
+            start_guide_fraction=start_guide_fraction,
         )
         
         # UNet configs
@@ -249,6 +253,8 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             tensor_args=self.tensor_args,
         )
         
+        # Attach guide manager to model (critical for guidance to work!)
+        self.model.set_guide_manager(guide)
         
         t_start_guide = ceil(start_guide_fraction * n_flow_steps)
         

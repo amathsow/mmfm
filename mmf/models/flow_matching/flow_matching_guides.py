@@ -21,7 +21,13 @@ from mmf.config.mmf_params import MMFParams as params
 # ===============================================================
 
 class FlowMatchingGuideBase(nn.Module, ABC):
-    """Base class for flow matching guides."""
+    """
+    Base class for flow matching guides.
+    
+    Two approaches (following MMD paper):
+    1. Direct gradient computation (current approach)
+    2. Cost-based with autograd (MMD approach)
+    """
 
     def __init__(self, scale: float = 1e-3, tensor_args: Optional[Dict] = None, **kwargs):
         super().__init__()
@@ -30,72 +36,175 @@ class FlowMatchingGuideBase(nn.Module, ABC):
 
     @abc.abstractmethod
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute guidance gradients for trajectory x."""
+        """
+        Compute cost for trajectory x (to be maximized).
+        
+        Returns:
+            Cost value (scalar per trajectory in batch)
+        """
         pass
+    
+    def gradients(self, x: torch.Tensor) -> tuple:
+        """
+        Compute cost and gradients via autograd (MMD-style).
+        
+        Args:
+            x: Trajectories [batch, horizon, state_dim]
+        
+        Returns:
+            (cost, gradient) where gradient is [batch, horizon, state_dim]
+        """
+        x = x.clone()
+        x.requires_grad_(True)
+        y = self.forward(x)
+        # y.sum() is a surrogate to compute gradients of independent quantities over the batch dimension
+        grad = torch.autograd.grad([y.sum()], [x], create_graph=False)[0]
+        x.detach()
+        return y, grad
 
 
 class FlowMatchingCollisionAvoidanceGuide(FlowMatchingGuideBase):
-    """Analytic collision avoidance guide for flow matching."""
+    """
+    Collision avoidance guide using SDF (MMD-style cost-based).
+    Computes collision cost for all points in trajectory.
+    """
 
     def __init__(self, env, scale: float = 1e-2, **kwargs):
         super().__init__(scale=scale, **kwargs)
         self.env = env
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Compute repulsive gradients from obstacles using SDF."""
+        """
+        Compute collision cost (to be maximized, i.e., minimize collision).
+        
+        Args:
+            x: Trajectories [batch, horizon, state_dim]
+        
+        Returns:
+            Cost [batch] - negative collision cost (maximize = avoid collision)
+        """
         try:
-            x_pos = x[..., :2]
-            sdf_vals = self.env.compute_sdf(x_pos)
-            sdf_grads = self.env.compute_sdf_gradient(x_pos)
-
-            # Apply near obstacles
-            collision_mask = sdf_vals < 0.1
-            guidance = torch.zeros_like(x)
-            guidance[..., :2] = sdf_grads * collision_mask.unsqueeze(-1)
-            return self.scale * guidance
-
+            x_pos = x[..., :2]  # Extract position
+            collision_cost = self.env.compute_collision_cost(x_pos, field_type='sdf')
+            cost = collision_cost.sum(-1)  # Sum over horizon
+            return -1.0 * self.scale * cost  # Maximize (negative collision cost)
         except Exception:
-            return torch.zeros_like(x)
+            # Fallback if env doesn't have compute_collision_cost
+            try:
+                sdf_vals = self.env.compute_sdf(x_pos)
+                # Penalize points inside or near obstacles
+                collision_cost = torch.relu(-sdf_vals)  # Positive when in collision
+                cost = collision_cost.sum(-1)
+                return -1.0 * self.scale * cost
+            except Exception:
+                return torch.zeros(x.shape[0], device=x.device)
 
 
 class FlowMatchingSmoothnessGuide(FlowMatchingGuideBase):
-    """Encourages locally smooth trajectories (small acceleration)."""
+    """
+    Smoothness cost as finite difference of velocity (acceleration).
+    Following MMD GuideSmoothnessFiniteDifferenceVelocity.
+    """
+
+    def __init__(self, robot=None, method='central', scale: float = 1e-3, **kwargs):
+        super().__init__(scale=scale, **kwargs)
+        self.robot = robot
+        self.method = method
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Compute smoothness cost (to be maximized, i.e., minimize acceleration).
+        
+        Args:
+            x: Trajectories [batch, horizon, state_dim]
+        
+        Returns:
+            Cost [batch] - negative smoothness cost
+        """
         if x.shape[1] < 3:
-            return torch.zeros_like(x)
+            return torch.zeros(x.shape[0], device=x.device)
+        
         try:
-            x_pos = x[..., :2]
-            accel = x_pos[:, 2:] - 2 * x_pos[:, 1:-1] + x_pos[:, :-2]
-            guidance = torch.zeros_like(x)
-            guidance[:, :-2, :2] += accel
-            guidance[:, 1:-1, :2] -= 2 * accel
-            guidance[:, 2:, :2] += accel
-            return self.scale * guidance
+            x_pos = x[..., :2]  # Position only
+            
+            if self.method == 'central':
+                # Velocity via central finite difference
+                vel = 0.5 * (x_pos[:, 2:, :] - x_pos[:, :-2, :])
+                # Acceleration via finite difference of velocity
+                acc = vel[:, 1:, :] - vel[:, :-1, :]
+                # Minimize sum of accelerations
+                cost = torch.linalg.norm(acc, dim=-1).sum(-1)
+            elif self.method == 'second_order':
+                # Direct second-order finite difference (acceleration)
+                acc = x_pos[:, 2:, :] - 2 * x_pos[:, 1:-1, :] + x_pos[:, :-2, :]
+                cost = torch.linalg.norm(acc, dim=-1).sum(-1)
+            else:
+                raise NotImplementedError(f"Method {self.method} not implemented")
+            
+            return -1.0 * self.scale * cost  # Maximize (negative smoothness cost)
         except Exception:
-            return torch.zeros_like(x)
+            return torch.zeros(x.shape[0], device=x.device)
 
 
 class FlowMatchingGoalGuide(FlowMatchingGuideBase):
-    """Attracts final trajectory state to goal."""
+    """
+    Goal reaching cost - attracts final trajectory state to goal.
+    Following MMD GuideStateGoal and GuideTrajectoryLastPoint.
+    """
 
-    def __init__(self, goal_state=None, scale: float = 1e-3, **kwargs):
+    def __init__(self, goal_state=None, idx=-1, scale: float = 1e-3, **kwargs):
         super().__init__(scale=scale, **kwargs)
         self.goal_state = goal_state
+        self.idx = idx  # Which timestep to apply goal (default: -1 = last)
 
     def set_goal(self, goal_state):
         self.goal_state = goal_state
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Compute goal cost (to be maximized, i.e., minimize distance to goal).
+        
+        Args:
+            x: Trajectories [batch, horizon, state_dim]
+        
+        Returns:
+            Cost [batch] - negative distance to goal
+        """
         if self.goal_state is None:
-            return torch.zeros_like(x)
+            return torch.zeros(x.shape[0], device=x.device)
+        
         try:
-            goal_error = self.goal_state[:2] - x[:, -1, :2]
-            guidance = torch.zeros_like(x)
-            guidance[:, -1, :2] = goal_error
-            return self.scale * guidance
+            # L2 distance to goal
+            cost = torch.linalg.norm(x[:, self.idx, :2] - self.goal_state[:2], dim=-1)
+            return -1.0 * self.scale * cost  # Maximize (negative distance)
         except Exception:
-            return torch.zeros_like(x)
+            return torch.zeros(x.shape[0], device=x.device)
+
+
+class FlowMatchingSmoothnessFirstOrderGuide(FlowMatchingGuideBase):
+    """
+    First-order smoothness - minimizes sum of distances between consecutive waypoints.
+    Following MMD GuideTrajectorySmoothnessFirstOrder.
+    """
+    
+    def __init__(self, scale: float = 1e-3, **kwargs):
+        super().__init__(scale=scale, **kwargs)
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Compute first-order smoothness cost.
+        d(q_0,...,q_{H-1}) = sum_{i=1}^{H-1}(||q_i-q_{i-1}||^2)
+        
+        Args:
+            x: Trajectories [batch, horizon, state_dim]
+        
+        Returns:
+            Cost [batch] - negative path length
+        """
+        # x: [batch, horizon, dim]
+        position_diff = torch.diff(x[..., :2], dim=1)  # Position only
+        distance = torch.linalg.norm(position_diff, dim=-1).sum(-1)
+        return -1.0 * self.scale * distance  # maximize negative distance = minimize distance
 
 
 class FlowMatchingConstraintGuide(FlowMatchingGuideBase):
@@ -130,25 +239,37 @@ class FlowMatchingConstraintGuide(FlowMatchingGuideBase):
                     self.constraints_per_t.setdefault(t, []).append((q.to(**self.tensor_args), float(r), float(scale)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Compute constraint violation cost (to be maximized, i.e., minimize violations).
+        
+        Args:
+            x: Trajectories [batch, horizon, state_dim]
+        
+        Returns:
+            Cost [batch] - negative constraint violation cost
+        """
         if not self.constraints_per_t:
-            return torch.zeros_like(x)
+            return torch.zeros(x.shape[0], device=x.device)
+        
         B, H, D = x.shape
-        grads = torch.zeros_like(x)
         x_pos = x[..., :2]
+        total_cost = torch.zeros(B, device=x.device)
+        
         for t, constraints in self.constraints_per_t.items():
             if not (0 <= t < H):
                 continue
-            x_t = x_pos[:, t, :]
-            grad_pos_t = torch.zeros((B, 2), **self.tensor_args)
+            x_t = x_pos[:, t, :]  # [B, 2]
+            
             for q, r, scale in constraints:
+                # Distance to constraint point
                 diff = x_t - q.unsqueeze(0)
-                dist = torch.norm(diff + 1e-9, dim=-1, keepdim=True)
-                mask = (dist < r).float()
-                direction = diff / (dist + 1e-6)
-                strength = torch.clamp(r - dist, min=0.0)
-                grad_pos_t += scale * mask * strength * direction.squeeze(-1)
-            grads[:, t, :2] = grad_pos_t
-        return grads
+                dist = torch.norm(diff, dim=-1)  # [B]
+                
+                # Penalty when too close (inside radius r)
+                violation = torch.clamp(r - dist, min=0.0)
+                total_cost += scale * violation
+        
+        return -1.0 * total_cost  # Maximize (negative violation)
 
 
 # ===============================================================
@@ -157,15 +278,20 @@ class FlowMatchingConstraintGuide(FlowMatchingGuideBase):
 
 class FlowMatchingGuideManager(nn.Module):
     """
-    Combines autograd-based costs (MMD style) with analytic modular guides.
-    Supports constraint drift and embedded repulsion fields.
+    Flow Matching Guide Manager following MMD's GuideManagerTrajectoriesWithVelocity pattern.
+    
+    Architecture (matching MMD exactly):
+    - self.cost: CostComposite containing all cost functions
+    - self.extra_cost_l: Runtime-added costs (for prioritized planning)
+    - self.extra_costs_grad_weight_l: Weights for extra costs
+    
+    MMD Reference: GuideManagerTrajectoriesWithVelocity
     """
 
     def __init__(self,
                  dataset=None,
-                 cost=None,
+                 cost=None,  # CostComposite containing all cost functions
                  robot=None,
-                 guides: Optional[List[FlowMatchingGuideBase]] = None,
                  clip_grad=True,
                  clip_grad_rule='norm',
                  max_grad_norm=1.0,
@@ -175,9 +301,8 @@ class FlowMatchingGuideManager(nn.Module):
                  tensor_args=None):
         super().__init__()
         self.dataset = dataset
-        self.cost = cost
+        self.cost = cost  # CostComposite. Will be complemented with extra_cost_l at runtime
         self.robot = robot
-        self.guides = nn.ModuleList(guides or [])
         self.clip_grad = clip_grad
         self.clip_grad_rule = clip_grad_rule
         self.max_grad_norm = max_grad_norm
@@ -186,6 +311,7 @@ class FlowMatchingGuideManager(nn.Module):
         self.num_interpolated_points_for_collision = num_interpolated_points_for_collision
         self.tensor_args = tensor_args or {'device': 'cpu', 'dtype': torch.float32}
 
+        # Extra costs (for prioritized planning - added/removed at runtime)
         self.extra_cost_l = []
         self.extra_costs_grad_weight_l = []
 
@@ -193,57 +319,55 @@ class FlowMatchingGuideManager(nn.Module):
     # --- Guidance Computation ----
     # -----------------------------
 
-    def forward(self, x_normalized: torch.Tensor, t: Optional[float] = None) -> torch.Tensor:
-        """Compute total guidance gradient for given trajectory (autograd + modular)."""
-        total_grad = torch.zeros_like(x_normalized)
+    def forward(self, x_normalized):  # This is called by the model when asking for guidance.
+        x = x_normalized.clone()
+        with torch.enable_grad():
+            x.requires_grad_(True)
 
-        # 1. Analytic modular guides (collision, goal, smoothness, constraint)
-        for guide in self.guides:
-            total_grad += guide(x_normalized)
-
-        # 2. Autograd-based cost gradients (MMD style)
-        if self.cost is not None:
-            total_grad += self._compute_autograd_guidance(x_normalized)
-
-        # 3. Optional constraint drift field
-        drift = getattr(self, "_compute_constraint_drift", None)
-        if drift is not None and callable(drift):
-            drift_term = self._compute_constraint_drift(x_normalized, t)
-            if drift_term is not None:
-                total_grad += drift_term
-
-        return total_grad
-
-    def _compute_autograd_guidance(self, x_normalized):
-        x = x_normalized.clone().detach().requires_grad_(True)
-        if self.dataset is not None:
+            # unnormalize x
+            # x is normalized, but the guides are defined on unnormalized trajectory space
             x = self.dataset.unnormalize_trajectories(x)
 
-        x_interpolated = (
-            interpolate_points_v1(x, num_interpolated_points=self.num_interpolated_points_for_collision)
-            if self.interpolate_trajectories_for_collision
-            else x
-        )
+            if self.interpolate_trajectories_for_collision:
+                # finer interpolation of trajectory for better collision avoidance
+                x_interpolated = interpolate_points_v1(x, num_interpolated_points=self.num_interpolated_points_for_collision)
+            else:
+                x_interpolated = x
 
-        cost_l, weight_grad_cost_l = self.cost(
-            x, x_interpolated=x_interpolated, return_invidual_costs_and_weights=True
-        )
+            self.cost.cost_l.extend(self.extra_cost_l)
+            self.cost.weight_cost_l.extend(self.extra_costs_grad_weight_l)
 
-        grad_total = torch.zeros_like(x)
-        for cost, w in zip(cost_l, weight_grad_cost_l):
-            if torch.is_tensor(cost) and cost.requires_grad:
-                grad = torch.autograd.grad(cost.sum(), x, retain_graph=True)[0]
-                grad = self._clip_gradient(grad)
-                grad[..., 0, :] = grad[..., -1, :] = 0.0
-                grad_total += w * grad
+            # compute costs
+            # append the current velocity trajectory to the position trajectory only for non-interpolated trajectories
+            # self.cost calls the eval() method for each guide in the cost function.
+            cost_l, weight_grad_cost_l = self.cost(x, x_interpolated=x_interpolated, return_invidual_costs_and_weights=True)
 
-        return -grad_total  # negative for descent
+            self.cost.cost_l = self.cost.cost_l[:len(cost_l) - len(self.extra_cost_l)]
+            self.cost.weight_cost_l = self.cost.weight_cost_l[:len(weight_grad_cost_l) - len(self.extra_costs_grad_weight_l)]
 
-    # -----------------------------
-    # --- Gradient Utilities ------
-    # -----------------------------
+            grad = 0
+            for cost, weight_grad_cost in zip(cost_l, weight_grad_cost_l):
+                if torch.is_tensor(cost):
+                    # y.sum() is a surrogate to compute gradients of independent quantities over the batch dimension
+                    # x are the support points. Compute gradients wrt x, not x_interpolated
+                    grad_cost = torch.autograd.grad([cost.sum()], [x], retain_graph=True)[0]
 
-    def _clip_gradient(self, grad):
+                    # clip gradients
+                    grad_cost_clipped = self.clip_gradient(grad_cost)
+
+                    # zeroing gradients at start and goal
+                    grad_cost_clipped[..., 0, :] = 0.
+                    grad_cost_clipped[..., -1, :] = 0.
+
+                    # combine gradients
+                    grad_cost_clipped_weighted = weight_grad_cost * grad_cost_clipped
+                    grad += grad_cost_clipped_weighted
+
+        # gradient ascent
+        grad = -1. * grad
+        return grad
+
+    def clip_gradient(self, grad):
         if not self.clip_grad:
             return grad
         if self.clip_grad_rule == 'norm':
@@ -254,20 +378,7 @@ class FlowMatchingGuideManager(nn.Module):
             return torch.clamp(grad, -self.max_grad_value, self.max_grad_value)
         return grad
 
-    # -----------------------------
-    # --- Constraint Drift API ----
-    # -----------------------------
-    def set_active_constraints(self, constraints_l):
-        """Initialize active constraints for drift field computation."""
-        from math import exp
-        self._active_constraints_per_t = {}
-        for c in constraints_l or []:
-            if not isinstance(c, MultiPointConstraint):
-                continue
-            for idx, q in enumerate(c.q_l):
-                t_range = c.t_range_l[idx] if idx < len(c.t_range_l) else c.t_range_l[-1]
-                for t in range(int(t_range[0]), int(t_range[1])):
-                    self._active_constraints_per_t.setdefault(t, []).append(q.to(**self.tensor_args))
+    
     
     def add_extra_costs(self, extra_costs, extra_costs_grad_weights):
         self.extra_cost_l.extend(extra_costs)
@@ -278,31 +389,31 @@ class FlowMatchingGuideManager(nn.Module):
         self.extra_cost_l = []
         self.extra_costs_grad_weight_l = []
         
-    def _compute_constraint_drift(self, x, t_scalar: float):
-        if not hasattr(self, "_active_constraints_per_t"):
-            return None
-        if not getattr(params, 'embedded_constraint_drift', False):
-            return None
-        H = x.shape[1]
-        t_idx = int(t_scalar * (H - 1))
-        constraints = self._active_constraints_per_t.get(t_idx, [])
-        if not constraints:
-            return torch.zeros_like(x)
+    def clip_gradient(self, grad):
+        if self.clip_grad:
+            if self.clip_grad_rule == 'norm':
+                return self.clip_grad_by_norm(grad)
+            elif self.clip_grad_rule == 'value':
+                return self.clip_grad_by_value(grad)
+            else:
+                raise NotImplementedError
+        else:
+            return grad
 
-        device = x.device
-        B = x.shape[0]
-        drift = torch.zeros_like(x)
-        x_pos = x[..., :2]
-        x_t = x_pos[:, t_idx, :]
-        grad_pos_t = torch.zeros((B, 2), device=device)
-        for q in constraints:
-            diff = x_t - q.unsqueeze(0)
-            dist = torch.norm(diff + 1e-9, dim=-1, keepdim=True)
-            direction = diff / (dist + 1e-6)
-            strength = torch.exp(-0.5 * (dist / 0.3) ** 2) * 0.3
-            grad_pos_t += strength * direction.squeeze(-1)
-        drift[:, t_idx, :2] = grad_pos_t * getattr(params, 'constraint_drift_scale', 0.2)
-        return drift
+    def clip_grad_by_norm(self, grad):
+        # clip gradient by norm
+        if self.clip_grad:
+            grad_norm = torch.linalg.norm(grad + 1e-6, dim=-1, keepdims=True)
+            scale_ratio = torch.clip(grad_norm, 0., self.max_grad_norm) / grad_norm
+            grad = scale_ratio * grad
+        return grad
+
+    def clip_grad_by_value(self, grad):
+        # clip gradient by value
+        if self.clip_grad:
+            grad = torch.clip(grad, -self.max_grad_value, self.max_grad_value)
+        return grad
+
 
 
 # ===============================================================

@@ -8,15 +8,25 @@ class MMFParams:
     use_guide_on_extra_objects_only = False
     n_samples = 64 
     horizon = 64  # Number of steps in the trajectory.
-    n_flow_steps = 25  # Number of ODE integration steps
-    n_guide_steps = 20   
-    # Standardize name used across codebase
-    start_guide_fraction = 0.5  
+    n_flow_steps = 50  # Number of ODE integration steps
+    
+    
+    n_guide_steps = 5  # Number of gradient ascent steps per ODE integration step
+    start_guide_fraction = 0.5  # When to start applying guidance (0.0=start, 1.0=end, MMD uses ~0.5)
+    # NOTE: Guidance strength controlled by weight_grad_cost_* parameters below (not a separate scale)  
     trajectory_duration = 5.0  
     device = 'cuda'
     debug = True
     seed = 18
-    sampling_method = 'rkf45'
+    # ODE Integration Methods:
+    # Custom implementations: 'euler' (fast), 'rk4' (recommended), 'rkf45' (high accuracy)
+    # torchdiffeq (requires: pip install torchdiffeq): 'dopri5', 'dopri8', 'adaptive_heun', 'bosh3'
+    sampling_method = 'euler'  # RECOMMENDED: 'rk4' for best speed/accuracy balance
+    clip_vector_field_magnitude = None  # Set to float (e.g., 10.0) for numerical stability if needed
+    
+    # torchdiffeq-specific parameters (only used with dopri5/dopri8/adaptive_heun/bosh3)
+    torchdiffeq_rtol = 1e-5  # Relative tolerance for adaptive solvers
+    torchdiffeq_atol = 1e-7  # Absolute tolerance for adaptive solvers
     results_dir = 'results/'
     trained_models_dir = 'mmf_trained_models/'
     
@@ -24,7 +34,7 @@ class MMFParams:
     
 
     
-    # Cost weights (for evaluation/filtering only, not guidance)
+    # Cost weights 
     weight_grad_cost_collision = 2e-2
     weight_grad_cost_smoothness = 8e-2
     weight_grad_cost_constraints = 2e-1
@@ -37,7 +47,7 @@ class MMFParams:
 
 
     # Evaluation parameters
-    runtime_limit = 120  # 1 minute.
+    runtime_limit = 150  # 1 minute.
     data_adherence_linear_deviation_fraction = 0.1  # Points closer to start-goal line than fraction * length adhere.
     
     low_level_choose_path_from_batch_strategy = 'least_collisions' ## least_costs
