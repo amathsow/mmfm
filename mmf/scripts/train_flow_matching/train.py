@@ -43,13 +43,14 @@ os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
 @single_experiment_yaml
 def experiment(
     # Dataset 
-    dataset_subdir: str = 'EnvHighways2D-RobotPlanarDisk',
+    dataset_subdir: str = 'EnvEmpty2D-RobotPlanarDisk',
     include_velocity: bool = True,
 
     # Flow Matching Model 
     model_class: str = 'FlowMatchingModel',  
     n_flow_steps: int = 25,  
     sigma_min: float = 0.0001,
+    lambda_smooth_train: float = 0.0,  # Smoothness regularization weight during training
     
     # Loss function options:
     # - 'flow_matching': Standard flow matching loss
@@ -61,7 +62,7 @@ def experiment(
     
     # UNet architecture parameters 
     unet_input_dim: int = 32,
-    unet_dim_mults_option: int = 0,  # 0: (1,2,4), 1: (1,2,4,8), 2: (1,1,2,2,4,4)
+    unet_dim_mults_option: int = 1,  # 0: (1,2,4), 1: (1,2,4,8), 2: (1,1,2,2,4,4)
 
     # Training parameters 
     batch_size: int = 64,         
@@ -136,6 +137,7 @@ def experiment(
         n_flow_steps=n_flow_steps,
         sigma_min=sigma_min,
         loss_type=loss_type,
+        lambda_smooth_train=lambda_smooth_train,  # Smoothness regularization
     )
 
     # Model creation
@@ -166,6 +168,7 @@ def experiment(
     print(f"  Model: {model_class}")
     print(f"  Loss type: {loss_type}")
     print(f"  Flow steps: {n_flow_steps}")
+    print(f"  Smoothness regularization: {lambda_smooth_train}")
     print(f"  Training steps: {num_train_steps}")
     print(f"  Batch size: {batch_size}")
     print(f"  Learning rate: {lr}")
@@ -186,9 +189,8 @@ def experiment(
         val_loss_fn=val_loss_fn,
         steps_til_summary=steps_til_summary,
         steps_til_checkpoint=steps_til_ckpt,
-        # Training stability
-        clip_grad=True,
-        clip_grad_max_norm=0.1,  
+        # Training stability (MATCHING MMD)
+        clip_grad=True, 
         # EMA parameters 
         use_ema=use_ema,
         ema_decay=ema_decay,

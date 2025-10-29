@@ -21,39 +21,38 @@ else
     echo " No GPU detected, using CPU"
 fi
 
-# Set training parameters with OPTIMIZED configuration for SPEED
-BATCH_SIZE=64          
+# Set training parameters 
+BATCH_SIZE=128         
 NUM_TRAIN_STEPS=500000   
 LR=3e-4                 
 USE_EMA=true            
 SIGMA_MIN=0.0001         
 WANDB_PROJECT="mmf"
+LAMBDA_SMOOTH=0.0        # NO smoothness in training - use pure OT loss! Apply smoothness guidance at inference if needed. 
 
 # UNet architecture parameters 
 UNET_INPUT_DIM=32      
-UNET_DIM_MULTS_OPTION=0  
-
-# gradient clipping and weight decay
-CLIP_GRAD_NORM=0.5      
-WEIGHT_DECAY=1e-5       
+UNET_DIM_MULTS_OPTION=1  # MMD uses option 1: (1,2,4,8) 
+# gradient clipping 
+CLIP_GRAD_NORM=1.0          
 
 echo "  Starting Training with Flow Matching Model..."
 echo "  Dataset: $DATASET_SUBDIR"
 echo "  Loss Type: Optimal Transport Flow Matching "
 echo "  UNet Input Dim: $UNET_INPUT_DIM"
-echo "  UNet Architecture: Simple (1,2,4)"
+echo "  UNet Architecture: Deep (1,2,4,8) - MATCHING MMD"
 echo "  Flow Steps: 25 (standard)"
-echo "  Batch Size: $BATCH_SIZE"
+echo "  Batch Size: $BATCH_SIZE (MATCHING MMD)"
 echo "  Learning Rate: $LR"
 echo "  Training Steps: $NUM_TRAIN_STEPS"
 echo "  EMA: $USE_EMA"
 echo "  Sigma Min: $SIGMA_MIN"
+echo "  Smoothness Regularization: $LAMBDA_SMOOTH"
 echo "  Validation: Every 100 steps"
 echo "  Summary: Every 5000 steps"
 echo "  LR Scheduler: Cosine Annealing"
 echo "  Sigma Scheduler: Linear Decay"
-echo "  Gradient Clipping: $CLIP_GRAD_NORM"
-echo "  Weight Decay: $WEIGHT_DECAY"
+echo "  Gradient Clipping: $CLIP_GRAD_NORM (hardcoded in train.py)"
 
 # Activate conda environment
 echo "🔧 Activating conda environment..."
@@ -65,7 +64,7 @@ export PYTHONPATH="${PYTHONPATH}:$(pwd)"
 export HDF5_USE_FILE_LOCKING=FALSE
 
 # Set dataset
-DATASET_SUBDIR="EnvHighways2D-RobotPlanarDisk"
+DATASET_SUBDIR="EnvEmpty2D-RobotPlanarDisk"
 
 echo "Training Optimal Transport Flow Matching model on $DATASET_SUBDIR dataset..."
 
@@ -76,6 +75,7 @@ python mmf/scripts/train_flow_matching/train.py \
     --model_class="FlowMatchingModel" \
     --n_flow_steps=25 \
     --sigma_min=$SIGMA_MIN \
+    --lambda_smooth_train=$LAMBDA_SMOOTH \
     --unet_input_dim=$UNET_INPUT_DIM \
     --unet_dim_mults_option=$UNET_DIM_MULTS_OPTION \
     --loss_class="FlowMatchingLoss" \

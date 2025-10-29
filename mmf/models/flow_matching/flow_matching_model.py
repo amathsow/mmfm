@@ -111,9 +111,10 @@ class FlowMatchingModel(nn.Module, ABC):
                  context_model=None,           # Model for processing environment/task context
                  use_guidance=True,            # Whether to use physics-based guidance
                  guide_manager=None,           # Manager for physics guides
-                 n_guide_steps=2,              # Number of guidance steps per integration step
+                 n_guide_steps=5,              # Number of guidance steps per integration step
                  guide_scale=1.0,              # Scaling factor for guidance gradients
-                 start_guide_fraction=0.8,     # When to start applying guidance (0.8 = last 20% of flow)
+                 start_guide_fraction=0.5,     # When to start applying guidance (0.8 = last 20% of flow)
+                 lambda_smooth_train=0.05,      # Smoothness regularization weight during training (0.0 = disabled)
                  **kwargs):
         super().__init__()
 
@@ -131,6 +132,9 @@ class FlowMatchingModel(nn.Module, ABC):
         self.n_guide_steps = n_guide_steps
         self.guide_scale = guide_scale
         self.start_guide_fraction = start_guide_fraction
+        
+        # Training regularization
+        self.lambda_smooth_train = lambda_smooth_train  # Smoothness loss weight during training
         
         # Numerical stability parameter (inference only)
         self.clip_magnitude = None  # Set via params.clip_vector_field_magnitude if needed
@@ -224,6 +228,7 @@ class FlowMatchingModel(nn.Module, ABC):
     def _apply_hard_conditioning(self, x, hard_conds):
         
         if hard_conds is None:
+            print(f"Hard conditions are None")
             return x
             
         for t_cond, value in hard_conds.items():
@@ -243,6 +248,7 @@ class FlowMatchingModel(nn.Module, ABC):
         
         return x
 
+    @torch.no_grad()
     def sample_trajectory(self, 
                          context=None,
                          hard_conds=None,
@@ -292,7 +298,7 @@ class FlowMatchingModel(nn.Module, ABC):
     @torch.no_grad()
     def _sample_with_euler(self, x, context=None, hard_conds=None):
         """
-        Euler method for ODE integration (first-order, fast but less accurate).
+        Euler method for ODE integration (first-order ODE solver).
         
         Used in: Fast inference when speed is more important than precision
         
@@ -307,14 +313,14 @@ class FlowMatchingModel(nn.Module, ABC):
         dt = 1.0 / self.n_flow_steps  # Time step size
         
         # Debug: Print guidance frequency info (only once)
-        if hasattr(self, '_debug_printed') is False:
-            print(f"ODE Integration: {self.n_flow_steps} steps, dt={dt:.6f}")
-            if self.use_guidance:
-                start_step = int(self.n_flow_steps * self.start_guide_fraction)
-                guided_ode_steps = self.n_flow_steps - start_step
-                total_guidance_calls = guided_ode_steps * self.n_guide_steps
-                print(f"Guidance: {self.n_guide_steps} grad steps × {guided_ode_steps} ODE steps (from t≥{self.start_guide_fraction}) = {total_guidance_calls} total calls")
-            self._debug_printed = True
+        #if hasattr(self, '_debug_printed') is False:
+        #    print(f"ODE Integration: {self.n_flow_steps} steps, dt={dt:.6f}")
+        #    if self.use_guidance:
+        #        start_step = int(self.n_flow_steps * self.start_guide_fraction)
+        #        guided_ode_steps = self.n_flow_steps - start_step
+        #        total_guidance_calls = guided_ode_steps * self.n_guide_steps
+        #        print(f"Guidance: {self.n_guide_steps} grad steps × {guided_ode_steps} ODE steps (from t≥{self.start_guide_fraction}) = {total_guidance_calls} total calls")
+        #    self._debug_printed = True
         
         for i in range(self.n_flow_steps):
             t_current = i / self.n_flow_steps  # Current time in [0,1]
@@ -326,8 +332,7 @@ class FlowMatchingModel(nn.Module, ABC):
             # Euler integration step
             x = x + dt * v_pred
             
-            # MMD-style guidance pattern: integrate → guide → hard_condition
-            # (analogous to MMD's: denoise → guide_gradient_steps → add_noise)
+            # guidance
             if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
                 x = self._apply_iterative_guidance(x, t_current, hard_conds)
             
@@ -366,8 +371,7 @@ class FlowMatchingModel(nn.Module, ABC):
             # Weighted combination of slopes (RK4)
             x = x + dt * (k1 + 2*k2 + 2*k3 + k4) / 6.0
             
-            # MMD-style guidance pattern: integrate → guide → hard_condition
-            # (analogous to MMD's: denoise → guide_gradient_steps → add_noise)
+            # guidance
             if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
                 x = self._apply_iterative_guidance(x, t_current, hard_conds)
             
@@ -379,68 +383,48 @@ class FlowMatchingModel(nn.Module, ABC):
     @torch.no_grad()
     def _sample_with_rkf45(self, x, context=None, hard_conds=None):
         """
-        Runge-Kutta-Fehlberg 4(5) method - 4th order with 5th order error estimation.
-        Based on Fehlberg's original formulation (NASA TR R-315, 1969).
-        
-        Note: This is a FIXED-STEP version for simplicity. True RKF45 has adaptive stepping.
-        
-        Used in: High-accuracy inference for Flow Matching
-        
-        Args:
-            x: Initial trajectory [batch, horizon, state_dim]
-            context: Environment/task context
-            hard_conds: Fixed waypoints
-        
-        Returns:
-            Integrated trajectory [batch, horizon, state_dim]
+        Fixed-step Cash-Karp RK45 implementation (4th/5th order pair).
+        Uses Cash-Karp coefficients (see Press et al., Numerical Recipes).
         """
         dt = 1.0 / self.n_flow_steps
-        
+
+        # Cash-Karp coefficients
+        a2, a3, a4, a5, a6 = 1/5.0, 3/10.0, 3/5.0, 1.0, 7/8.0
+        b21 = 1/5.0
+        b31, b32 = 3/40.0, 9/40.0
+        b41, b42, b43 = 3/10.0, -9/10.0, 6/5.0
+        b51, b52, b53, b54 = -11/54.0, 5/2.0, -70/27.0, 35/27.0
+        b61, b62, b63, b64, b65 = 1631/55296.0, 175/512.0, 575/13824.0, 44275/110592.0, 253/4096.0
+
+        c1 = 37/378.0
+        c3 = 250/621.0
+        c4 = 125/594.0
+        c6 = 512/1771.0
+
+        # 5th-order solution uses c_i; 4th-order uses an alternative set if you want an error estimate.
         for i in range(self.n_flow_steps):
             t_current = i / self.n_flow_steps
             t_batch = torch.full((x.shape[0],), t_current, device=x.device)
-            
-            # RKF45 stages (Fehlberg's coefficients)
-            # k1 at t
+
             k1 = self.predict_vector_field(x, t_batch, context=context)
-            
-            # k2 at t + h/4
-            x_temp = x + dt * k1 / 4.0
-            t_temp = torch.full((x.shape[0],), t_current + dt/4.0, device=x.device)
-            k2 = self.predict_vector_field(x_temp, t_temp, context=context)
-            
-            # k3 at t + 3h/8
-            x_temp = x + dt * (3.0*k1 + 9.0*k2) / 32.0
-            t_temp = torch.full((x.shape[0],), t_current + 3.0*dt/8.0, device=x.device)
-            k3 = self.predict_vector_field(x_temp, t_temp, context=context)
-            
-            # k4 at t + 12h/13
-            x_temp = x + dt * (1932.0*k1 + (7296.0*k2 - 7200.0*k3)) / 2197.0
-            t_temp = torch.full((x.shape[0],), t_current + 12.0*dt/13.0, device=x.device)
-            k4 = self.predict_vector_field(x_temp, t_temp, context=context)
-            
-            # k5 at t + h
-            x_temp = x + dt * ((8341.0*k1 - 845.0*k4) + (29440.0*k2 - 32832.0*k3)) / 4104.0
-            t_temp = torch.full((x.shape[0],), t_current + dt, device=x.device)
-            k5 = self.predict_vector_field(x_temp, t_temp, context=context)
-            
-            # k6 at t + h/2
-            x_temp = x + dt * ((-6080.0*k1 + (9295.0*k4 - 5643.0*k5)) + (41040.0*k2 - 28352.0*k3)) / 20520.0
-            t_temp = torch.full((x.shape[0],), t_current + dt/2.0, device=x.device)
-            k6 = self.predict_vector_field(x_temp, t_temp, context=context)
-            
-            # 5th order solution (more accurate)
-            x = x + dt * ((902880.0*k1 + (3855735.0*k4 - 1371249.0*k5)) + (3953664.0*k2 + 277020.0*k6)) / 7618050.0
-            
-            # Re-apply hard conditioning after each step (like MMD)
-            x = self._apply_hard_conditioning(x, hard_conds)
-            
-            # Apply iterative guidance (MMD-style: multiple gradient steps per ODE step)
+            k2 = self.predict_vector_field(x + dt * (b21 * k1), torch.full((x.shape[0],), t_current + a2*dt, device=x.device), context=context)
+            k3 = self.predict_vector_field(x + dt * (b31 * k1 + b32 * k2), torch.full((x.shape[0],), t_current + a3*dt, device=x.device), context=context)
+            k4 = self.predict_vector_field(x + dt * (b41 * k1 + b42 * k2 + b43 * k3), torch.full((x.shape[0],), t_current + a4*dt, device=x.device), context=context)
+            k5 = self.predict_vector_field(x + dt * (b51 * k1 + b52 * k2 + b53 * k3 + b54 * k4), torch.full((x.shape[0],), t_current + a5*dt, device=x.device), context=context)
+            k6 = self.predict_vector_field(x + dt * (b61 * k1 + b62 * k2 + b63 * k3 + b64 * k4 + b65 * k5), torch.full((x.shape[0],), t_current + a6*dt, device=x.device), context=context)
+
+            # 5th-order update (Cash-Karp)
+            x = x + dt * (c1 * k1 + c3 * k3 + c4 * k4 + c6 * k6)
+
+            # guidance (same behavior as RK4): apply when t_current >= start fraction
             if self.use_guidance and self.guide_manager is not None and t_current >= self.start_guide_fraction:
-                print(f"Applying guidance at time {t_current}")
                 x = self._apply_iterative_guidance(x, t_current, hard_conds)
-        
+
+            # Re-apply hard conditioning AFTER guidance (preserve start/goal)
+            x = self._apply_hard_conditioning(x, hard_conds)
+
         return x
+
 
     @torch.no_grad()
     def _sample_with_torchdiffeq(self, x, context=None, hard_conds=None, method='dopri5'):
@@ -495,12 +479,6 @@ class FlowMatchingModel(nn.Module, ABC):
         # Store shape for reshaping inside ODE function
         self._temp_x_shape = x.shape
         
-        # Flatten x for torchdiffeq
-        x_flat = x.reshape(-1)
-        
-        # Time span [0, 1]
-        t_span = torch.tensor([0.0, 1.0], device=x.device)
-        
         # Get tolerance parameters from config (if available)
         try:
             from mmf.config import mmf_params as params
@@ -510,21 +488,32 @@ class FlowMatchingModel(nn.Module, ABC):
             rtol = 1e-5
             atol = 1e-7
         
-        # Integrate ODE
-        # Note: torchdiffeq returns [2, batch*horizon*state_dim], we take the final state
-        solution = odeint(ode_func, x_flat, t_span, method=method, rtol=rtol, atol=atol)
-        x_final_flat = solution[-1]  # Final state at t=1
+        # To apply guidance during integration (matching Euler/RK4/RKF45 behavior),
+        # we split the integration into n_flow_steps segments and apply guidance between them
+        dt = 1.0 / self.n_flow_steps
         
-        # Reshape back to [batch, horizon, state_dim]
-        x = x_final_flat.reshape(self._temp_x_shape)
-        
-        # Apply hard conditioning at the end
-        x = self._apply_hard_conditioning(x, hard_conds)
-        
-        # Apply iterative guidance at the final state
-        if self.use_guidance and self.guide_manager is not None:
-            x = self._apply_iterative_guidance(x, 1.0, hard_conds)
-        
+        for i in range(self.n_flow_steps):
+            t_current = i / self.n_flow_steps
+            t_next = (i + 1) / self.n_flow_steps
+            
+            # Flatten x for torchdiffeq
+            x_flat = x.reshape(-1)
+            
+            # Integrate from t_current to t_next
+            t_span = torch.tensor([t_current, t_next], device=x.device)
+            solution = odeint(ode_func, x_flat, t_span, method=method, rtol=rtol, atol=atol)
+            x_flat = solution[-1]  # State at t_next
+            
+            # Reshape back to [batch, horizon, state_dim]
+            x = x_flat.reshape(self._temp_x_shape)
+            
+            # Apply iterative guidance (matching other integrators' behavior)
+            if self.use_guidance and self.guide_manager is not None and t_next >= self.start_guide_fraction:
+                x = self._apply_iterative_guidance(x, t_next, hard_conds)
+            
+            # Apply hard conditioning after each step
+            x = self._apply_hard_conditioning(x, hard_conds)
+
         # Clean up temporary storage
         del self._temp_context
         del self._temp_hard_conds
@@ -536,32 +525,32 @@ class FlowMatchingModel(nn.Module, ABC):
         """
         Apply multiple guidance gradient steps (MMD-style iterative refinement).
         
-        Following MMD's guide_gradient_steps pattern EXACTLY:
+        The guidance follows this pattern:
         ```python
         for _ in range(n_guide_steps):
-            grad_scaled = guide(x)      # Returns -grad (negative gradient)
-            x = x + grad_scaled         # Gradient ASCENT (x = x + (-grad))
-            x = apply_hard_conditioning(x, hard_conds)
+            grad = guide(x)                    # Returns -grad (negative gradient for ascent)
+            x = x + guide_scale * grad         # Scaled gradient ascent
+            x = apply_hard_conditioning(x)     # Re-apply start/goal constraints
         ```
         
         Args:
             x: Current trajectories [batch, horizon, state_dim]
-            t_current: Current flow time in [0, 1]
+            t_current: Current flow time in [0, 1] (unused, kept for API compatibility)
             hard_conds: Hard conditioning constraints
         
         Returns:
             Refined trajectories after n_guide_steps gradient ascent steps
         """
-        for guide_step in range(self.n_guide_steps):
+        for _ in range(self.n_guide_steps):
             # Compute guidance gradient (returns -grad for ascent)
             # FlowMatchingGuideManager.forward() returns: grad = -1. * grad_cost
-            grad_scaled = self.guide_manager(x)
+            grad = self.guide_manager(x)
             
-            # Apply gradient step (MMD pattern: x = x + grad_scaled)
-            # Since grad_scaled is already negated, this is gradient ascent
-            x = x + grad_scaled
+            # Apply guidance with scaling factor
+            # Since grad is already negated (-grad_cost), this is gradient ascent
+            x = x + self.guide_scale * grad
             
-            # Re-apply hard conditioning after each guidance step (preserve start/goal)
+            # Re-apply hard conditioning after each guidance step 
             x = self._apply_hard_conditioning(x, hard_conds)
         
         return x
@@ -744,12 +733,16 @@ class FlowMatchingModel(nn.Module, ABC):
         """
         Optimal transport flow matching loss (learns straight-line paths).
         
+        Can optionally include smoothness regularization if lambda_smooth_train > 0.
+        
+        Follows MMD's pattern: apply hard conditioning to both noisy input and prediction.
+        
         Used in: Training for more direct, efficient trajectories
         
         Args:
             x_1: Target trajectories [batch, horizon, state_dim]
             context: Environment/task context
-            hard_conds: Hard constraints to respect during training
+            hard_conds: Hard constraints to respect during training (dict: {timestep: value})
         
         Returns:
             Loss that encourages straight-line optimal transport paths
@@ -767,18 +760,8 @@ class FlowMatchingModel(nn.Module, ABC):
         # This enforces the most direct path between distributions
         x_t = (1 - t.view(-1, 1, 1)) * x_0 + t.view(-1, 1, 1) * x_1
         
-        # Apply hard conditioning if available
-        if hard_conds is not None:
-            for t_cond, value in hard_conds.items():
-                if t_cond == -1:
-                    t_cond = x_t.shape[1] - 1
-                if 0 <= t_cond < x_t.shape[1]:
-                    # Handle different batch sizes
-                    if value.dim() == 1:
-                        value = value.unsqueeze(0)
-                    if value.shape[0] == 1 and batch_size > 1:
-                        value = value.expand(batch_size, -1)
-                    x_t[:, t_cond] = value
+        # Apply hard conditioning to interpolated trajectory (like MMD does to x_noisy)
+        x_t = self._apply_hard_conditioning(x_t, hard_conds)
         
         # True vector field (constant velocity along straight line)
         u_t = x_1 - x_0
@@ -786,8 +769,42 @@ class FlowMatchingModel(nn.Module, ABC):
         # Predicted vector field
         v_pred = self.predict_vector_field(x_t, t, context=context)
         
-        # MSE loss
-        loss = torch.mean((v_pred - u_t) ** 2)
+        # Apply hard conditioning to prediction (like MMD does to x_recon)
+        # Note: This ensures the model respects boundary conditions
+        #v_pred = self._apply_hard_conditioning(v_pred, hard_conds)
+        
+        # MSE loss (main OT objective)
+        loss_ot = torch.mean((v_pred - u_t) ** 2)
+        
+        # Optional: Add smoothness regularization during training
+        if hasattr(self, 'lambda_smooth_train') and self.lambda_smooth_train > 0:
+            # Smoothness loss on the interpolated trajectories x_t
+            # x_t has shape [batch, horizon, state_dim]
+            # For state_dim = 4 (pos_x, pos_y, vel_x, vel_y), velocity is last 2 dims
+            
+            if self.state_dim == 4:  # 2D planar robot with velocity
+                vel_t = x_t[:, :, 2:]  # [batch, horizon, 2]
+            elif self.state_dim == 6:  # 3D robot with velocity
+                vel_t = x_t[:, :, 3:]  # [batch, horizon, 3]
+            else:
+                # General case: assume second half is velocity
+                vel_t = x_t[:, :, self.state_dim // 2:]
+            
+            # Acceleration = change in velocity
+            acc_t = torch.diff(vel_t, dim=1)  # [batch, horizon-1, vel_dim]
+            
+            # Smoothness loss: minimize acceleration magnitude
+            loss_smooth = torch.mean(torch.linalg.norm(acc_t, dim=-1))
+            
+            # Combined loss
+            loss = loss_ot + self.lambda_smooth_train * loss_smooth
+            
+            # Debug logging (only occasionally to avoid spam)
+            if torch.rand(1).item() < 0.001:  # Log 0.1% of batches
+                print(f"[Smoothness Training] loss_ot={loss_ot.item():.4f}, loss_smooth={loss_smooth.item():.6f}, "
+                      f"weighted_smooth={self.lambda_smooth_train * loss_smooth.item():.4f}, total={loss.item():.4f}")
+        else:
+            loss = loss_ot
         
         return loss
 
@@ -853,7 +870,10 @@ class FlowMatchingModel(nn.Module, ABC):
 
     @torch.no_grad()
     def warmup(self, horizon=64, device='cuda'):
+        """
+        Run a dummy forward pass to warm up TorchDynamo / cudnn / compile caches.
+        """
         shape = (2, horizon, self.state_dim)
         x = torch.randn(shape, device=device)
         t = make_timesteps(2, 1, device)
-        self.model(x, t, context=None)
+        _ = self.model(x, t, context=None)  # run one forward to build graph

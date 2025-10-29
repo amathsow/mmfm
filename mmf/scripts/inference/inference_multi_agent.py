@@ -79,6 +79,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         'results_dir': mmf_params.results_dir,
         'tensor_args': tensor_args,
     }
+ 
     
     # ============================
     # High-level planner args
@@ -330,7 +331,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 5
+    test_config_single_tile.num_agents = 1
     test_config_single_tile.instance_name = "test"
     test_config_single_tile.multi_agent_planner_class = "PP"  # Or "ECBS" or "XCBS" or "CBS" or "PP".
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
@@ -346,8 +347,8 @@ if __name__ == '__main__':
     # ============================
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
-        # test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
-        test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
+        test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
         # test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
         # test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         # test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]

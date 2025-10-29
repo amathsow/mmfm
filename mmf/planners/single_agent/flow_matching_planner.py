@@ -28,6 +28,7 @@ from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 
 from mp_baselines.planners.costs.cost_functions import CostCollision, CostComposite, CostGPTrajectory, CostConstraint, CostMaxVelocity
 from mmf.models.flow_matching.flow_matching_guides import FlowMatchingGuideManager
+from mmf.common.trajectory_utils import smooth_trajs
 
 
 class FlowMatchingPlanner(SingleAgentPlanner):

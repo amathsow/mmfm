@@ -8,11 +8,11 @@ class MMFParams:
     use_guide_on_extra_objects_only = False
     n_samples = 64 
     horizon = 64  # Number of steps in the trajectory.
-    n_flow_steps = 50  # Number of ODE integration steps
+    n_flow_steps = 25  # Number of ODE integration steps
     
     
-    n_guide_steps = 5  # Number of gradient ascent steps per ODE integration step
-    start_guide_fraction = 0.5  # When to start applying guidance (0.0=start, 1.0=end, MMD uses ~0.5)
+    n_guide_steps = 20 # Number of gradient ascent steps per ODE integration step
+    start_guide_fraction = 0.5  # When to start applying guidance (0.0=start, 1.0=end)
     # NOTE: Guidance strength controlled by weight_grad_cost_* parameters below (not a separate scale)  
     trajectory_duration = 5.0  
     device = 'cuda'
@@ -21,7 +21,7 @@ class MMFParams:
     # ODE Integration Methods:
     # Custom implementations: 'euler' (fast), 'rk4' (recommended), 'rkf45' (high accuracy)
     # torchdiffeq (requires: pip install torchdiffeq): 'dopri5', 'dopri8', 'adaptive_heun', 'bosh3'
-    sampling_method = 'euler'  # RECOMMENDED: 'rk4' for best speed/accuracy balance
+    sampling_method = 'rkf45'  # RECOMMENDED: 'rk4' for best speed/accuracy balance
     clip_vector_field_magnitude = None  # Set to float (e.g., 10.0) for numerical stability if needed
     
     # torchdiffeq-specific parameters (only used with dopri5/dopri8/adaptive_heun/bosh3)
@@ -43,6 +43,8 @@ class MMFParams:
     # Multi-agent planning parameters
     vertex_constraint_radius = robot_planar_disk_radius * 2.4  
     factor_num_interpolated_points_for_collision = 1.5 
+    
+   
     
 
 

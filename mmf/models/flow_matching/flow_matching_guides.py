@@ -146,6 +146,47 @@ class FlowMatchingSmoothnessGuide(FlowMatchingGuideBase):
             return torch.zeros(x.shape[0], device=x.device)
 
 
+class FlowMatchingJerkGuide(FlowMatchingGuideBase):
+    """
+    Jerk cost as third-order finite difference of position.
+    Penalizes the rate of change of acceleration, promoting high smoothness.
+    """
+
+    def __init__(self, scale: float = 1e-3, **kwargs):
+        super().__init__(scale=scale, **kwargs)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Compute jerk cost (to be maximized, i.e., minimize jerk).
+        
+        Args:
+            x: Trajectories [batch, horizon, state_dim]
+        
+        Returns:
+            Cost [batch] - negative jerk cost
+        """
+        # Requires at least 4 waypoints for a 3rd-order difference: (t, t+1, t+2, t+3)
+        if x.shape[1] < 4: 
+            return torch.zeros(x.shape[0], device=x.device)
+        
+        try:
+            x_pos = x[..., :2]  # Position only [B, H, 2]
+            
+            # Third-order finite difference (Jerk) on position
+            # Requires slicing up to H-3
+            jerk = (x_pos[:, 3:, :] 
+                    - 3 * x_pos[:, 2:-1, :] 
+                    + 3 * x_pos[:, 1:-2, :] 
+                    - x_pos[:, :-3, :])
+            
+            # Minimize sum of squared jerk norms
+            cost = torch.linalg.norm(jerk, dim=-1).sum(-1)
+            
+            return -1.0 * self.scale * cost  # Maximize (negative jerk cost)
+        except Exception:
+            return torch.zeros(x.shape[0], device=x.device)
+
+
 class FlowMatchingGoalGuide(FlowMatchingGuideBase):
     """
     Goal reaching cost - attracts final trajectory state to goal.
@@ -278,14 +319,13 @@ class FlowMatchingConstraintGuide(FlowMatchingGuideBase):
 
 class FlowMatchingGuideManager(nn.Module):
     """
-    Flow Matching Guide Manager following MMD's GuideManagerTrajectoriesWithVelocity pattern.
+    Flow Matching Guide Manager following 
     
-    Architecture (matching MMD exactly):
+
     - self.cost: CostComposite containing all cost functions
     - self.extra_cost_l: Runtime-added costs (for prioritized planning)
     - self.extra_costs_grad_weight_l: Weights for extra costs
-    
-    MMD Reference: GuideManagerTrajectoriesWithVelocity
+    similar to MMD guidance
     """
 
     def __init__(self,
@@ -311,7 +351,7 @@ class FlowMatchingGuideManager(nn.Module):
         self.num_interpolated_points_for_collision = num_interpolated_points_for_collision
         self.tensor_args = tensor_args or {'device': 'cpu', 'dtype': torch.float32}
 
-        # Extra costs (for prioritized planning - added/removed at runtime)
+        # Extra costs 
         self.extra_cost_l = []
         self.extra_costs_grad_weight_l = []
 
@@ -367,16 +407,6 @@ class FlowMatchingGuideManager(nn.Module):
         grad = -1. * grad
         return grad
 
-    def clip_gradient(self, grad):
-        if not self.clip_grad:
-            return grad
-        if self.clip_grad_rule == 'norm':
-            norm = torch.linalg.norm(grad + 1e-6, dim=-1, keepdim=True)
-            scale_ratio = torch.clamp(norm, 0., self.max_grad_norm) / norm
-            return grad * scale_ratio
-        elif self.clip_grad_rule == 'value':
-            return torch.clamp(grad, -self.max_grad_value, self.max_grad_value)
-        return grad
 
     
     
@@ -388,7 +418,7 @@ class FlowMatchingGuideManager(nn.Module):
         """Clear all extra costs (matching MPD's API)."""
         self.extra_cost_l = []
         self.extra_costs_grad_weight_l = []
-        
+
     def clip_gradient(self, grad):
         if self.clip_grad:
             if self.clip_grad_rule == 'norm':
@@ -398,7 +428,7 @@ class FlowMatchingGuideManager(nn.Module):
             else:
                 raise NotImplementedError
         else:
-            return grad
+            return grad   
 
     def clip_grad_by_norm(self, grad):
         # clip gradient by norm
@@ -416,42 +446,3 @@ class FlowMatchingGuideManager(nn.Module):
 
 
 
-# ===============================================================
-# === Helper Factory Functions ==================================
-# ===============================================================
-
-def create_default_guide_manager(env=None, robot=None, dataset=None, tensor_args=None) -> FlowMatchingGuideManager:
-    """Default guide manager: collision + smoothness via autograd (MMD-style)."""
-    from mp_baselines.planners.costs.cost_functions import CostCollision, CostComposite, CostGPTrajectory
-    cost_l, weight_cost_l = [], []
-
-    if env is not None and robot is not None:
-        cost_l.append(CostCollision(robot, 64, field=env, tensor_args=tensor_args))
-        weight_cost_l.append(getattr(params, 'weight_grad_cost_collision', 2e-2))
-    if robot is not None:
-        cost_l.append(CostGPTrajectory(robot, 64, tensor_args=tensor_args))
-        weight_cost_l.append(getattr(params, 'weight_grad_cost_smoothness', 8e-2))
-
-    from mp_baselines.planners.costs.cost_functions import CostComposite
-    cost_composite = CostComposite(robot, 64, cost_list=cost_l, weights_cost_l=weight_cost_l, tensor_args=tensor_args)
-
-    return FlowMatchingGuideManager(
-        dataset=dataset,
-        cost=cost_composite,
-        robot=robot,
-        interpolate_trajectories_for_collision=True,
-        num_interpolated_points_for_collision=96,
-        tensor_args=tensor_args
-    )
-
-
-def create_ot_guide_manager(env=None, robot=None, goal_state=None, tensor_args=None) -> FlowMatchingGuideManager:
-    """Analytic guide manager optimized for Optimal Transport FM models."""
-    guides = []
-    if env is not None:
-        guides.append(FlowMatchingCollisionAvoidanceGuide(env=env, scale=8.0, tensor_args=tensor_args))
-    guides.append(FlowMatchingSmoothnessGuide(scale=0.05, tensor_args=tensor_args))
-    if goal_state is not None:
-        guides.append(FlowMatchingGoalGuide(goal_state=goal_state, scale=2.0, tensor_args=tensor_args))
-
-    return FlowMatchingGuideManager(guides=guides, tensor_args=tensor_args)
