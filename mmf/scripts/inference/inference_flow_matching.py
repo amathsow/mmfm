@@ -27,7 +27,7 @@ from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
 from torch_robotics.environments.env_conveyor_2d import EnvConveyor2D
 from mmf.utils.trajectory_utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
-from torch_robotics.trajectory.metrics import compute_path_length_from_pos, compute_average_acceleration_from_pos_vel
+from torch_robotics.trajectory.metrics import compute_path_length_from_pos, compute_average_acceleration_from_pos_vel, compute_smoothness
 
 class TrialSuccessStatus(Enum):
     UNKNOWN = -1
@@ -269,7 +269,8 @@ def compute_statistics(trajectories, start_states, goal_states, env):
         path_length = compute_path_length_from_pos(traj_pos).item()
         stats['path_length_per_agent'] += path_length
         
-        # Smoothness (acceleration)
+        # Smoothness (acceleration) - matching MMD's metric exactly
+        traj_pos = traj[:, :2].unsqueeze(0)  # Add batch dimension
         traj_vel = traj[:, 2:4].unsqueeze(0)  # Add batch dimension
         acceleration = compute_average_acceleration_from_pos_vel(traj_pos, traj_vel).item()
         stats['mean_path_acceleration_per_agent'] += acceleration

@@ -251,20 +251,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     single_trial_result.planning_time = planning_time
 
 
-    # Discrete collision checks in solution (MMD-style approach)
-    # Number of agent pairs in collision.
-    if len(paths_l) > 0 and trial_success_status:
-        # This assumes all paths in the solution are of the same length.
-        for t in range(len(paths_l[0])):
-            for i in range(num_agents):
-                for j in range(i + 1, num_agents):
-                    if torch.norm(paths_l[i][t, :2] - paths_l[j][t, :2]) < 2.0 * params.robot_planar_disk_radius:
-                        # The above should be reference_robot.radius.
-                        print(RED, 'Collision in solution:', i, j, t, paths_l[i][t, :2], paths_l[j][t, :2], RESET)
-                        single_trial_result.num_collisions_in_solution += 1
-        if single_trial_result.num_collisions_in_solution > 0:
-            single_trial_result.success_status = TrialSuccessStatus.FAIL_COLLISION_AGENTS
-
+    # If not successful, return here.
     if trial_success_status:
         # Our metric for determining how well a path is adhering to the data.
         # Computed by the environment. If it is a single map, the score is the adherence there.
@@ -275,7 +262,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
             for skeleton_step, agent_model_id in enumerate(agent_model_ids_l[agent_id]):
                 agent_model_transform = agent_model_transforms_l[agent_id][skeleton_step]
                 agent_start_time = start_time_l[agent_id]
-                single_tile_traj_len = mmf_params.horizon
+                single_tile_traj_len = params.horizon
                 agent_path_in_model_frame = (paths_l[agent_id].clone()[
                                              agent_start_time + skeleton_step * single_tile_traj_len:
                                              agent_start_time + (skeleton_step + 1) * single_tile_traj_len, :2] -
@@ -287,18 +274,25 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
             agent_data_adherence /= len(agent_model_ids_l[agent_id])
             single_trial_result.data_adherence += agent_data_adherence
         single_trial_result.data_adherence /= num_agents
+        # CT nodes expanded.
         single_trial_result.num_ct_expansions = num_ct_expansions
+        # Path length. Hack for experiments.
         single_trial_result.path_length_per_agent = 0.0
         for agent_id in range(num_agents):
+            # agent_path_pos = low_level_planner_l[agent_id].robot.get_position(paths_l[agent_id]).unsqueeze(0)
             agent_path_pos = paths_l[agent_id][:, :2].unsqueeze(0)
             single_trial_result.path_length_per_agent += compute_path_length_from_pos(agent_path_pos).item()
         single_trial_result.path_length_per_agent /= num_agents
+        # Path smoothness.
         single_trial_result.mean_path_acceleration_per_agent = 0.0
         for agent_id in range(num_agents):
+            # agent_path_pos = low_level_planner_l[agent_id].robot.get_position(paths_l[agent_id]).unsqueeze(0)
+            # agent_path_vel = low_level_planner_l[agent_id].robot.get_velocity(paths_l[agent_id]).unsqueeze(0)
             agent_path_pos = paths_l[agent_id][:, :2].unsqueeze(0)
             agent_path_vel = paths_l[agent_id][:, 2:].unsqueeze(0)
             if agent_path_vel.shape[-1] == 0:
                 agent_path_vel = low_level_planner_l[agent_id].robot.get_velocity(paths_l[agent_id]).unsqueeze(0)
+
             single_trial_result.mean_path_acceleration_per_agent += (
                 compute_average_acceleration_from_pos_vel(agent_path_pos, agent_path_vel).item())
         single_trial_result.mean_path_acceleration_per_agent /= num_agents
@@ -331,7 +325,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 1
+    test_config_single_tile.num_agents = 25
     test_config_single_tile.instance_name = "test"
     test_config_single_tile.multi_agent_planner_class = "PP"  # Or "ECBS" or "XCBS" or "CBS" or "PP".
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"

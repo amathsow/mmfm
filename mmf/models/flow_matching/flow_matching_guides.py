@@ -146,47 +146,6 @@ class FlowMatchingSmoothnessGuide(FlowMatchingGuideBase):
             return torch.zeros(x.shape[0], device=x.device)
 
 
-class FlowMatchingJerkGuide(FlowMatchingGuideBase):
-    """
-    Jerk cost as third-order finite difference of position.
-    Penalizes the rate of change of acceleration, promoting high smoothness.
-    """
-
-    def __init__(self, scale: float = 1e-3, **kwargs):
-        super().__init__(scale=scale, **kwargs)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Compute jerk cost (to be maximized, i.e., minimize jerk).
-        
-        Args:
-            x: Trajectories [batch, horizon, state_dim]
-        
-        Returns:
-            Cost [batch] - negative jerk cost
-        """
-        # Requires at least 4 waypoints for a 3rd-order difference: (t, t+1, t+2, t+3)
-        if x.shape[1] < 4: 
-            return torch.zeros(x.shape[0], device=x.device)
-        
-        try:
-            x_pos = x[..., :2]  # Position only [B, H, 2]
-            
-            # Third-order finite difference (Jerk) on position
-            # Requires slicing up to H-3
-            jerk = (x_pos[:, 3:, :] 
-                    - 3 * x_pos[:, 2:-1, :] 
-                    + 3 * x_pos[:, 1:-2, :] 
-                    - x_pos[:, :-3, :])
-            
-            # Minimize sum of squared jerk norms
-            cost = torch.linalg.norm(jerk, dim=-1).sum(-1)
-            
-            return -1.0 * self.scale * cost  # Maximize (negative jerk cost)
-        except Exception:
-            return torch.zeros(x.shape[0], device=x.device)
-
-
 class FlowMatchingGoalGuide(FlowMatchingGuideBase):
     """
     Goal reaching cost - attracts final trajectory state to goal.

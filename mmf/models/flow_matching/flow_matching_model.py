@@ -729,23 +729,22 @@ class FlowMatchingModel(nn.Module, ABC):
         
         return loss
 
-    def compute_optimal_transport_loss(self, x_1, context=None, hard_conds=None):
+    def compute_optimal_transport_loss(self, x_1, context=None, hard_conds=None, current_step=None, total_steps=None):
         """
-        Optimal transport flow matching loss (learns straight-line paths).
+        Optimal transport flow matching loss with curriculum velocity smoothness.
         
-        Can optionally include smoothness regularization if lambda_smooth_train > 0.
-        
-        Follows MMD's pattern: apply hard conditioning to both noisy input and prediction.
-        
-        Used in: Training for more direct, efficient trajectories
+        Uses curriculum learning: gradually increases smoothness weight during training.
+        Applies smoothness to PREDICTED VELOCITY FIELD (more principled than x_t).
         
         Args:
             x_1: Target trajectories [batch, horizon, state_dim]
             context: Environment/task context
             hard_conds: Hard constraints to respect during training (dict: {timestep: value})
+            current_step: Current training step (for curriculum)
+            total_steps: Total training steps (for curriculum)
         
         Returns:
-            Loss that encourages straight-line optimal transport paths
+            Loss that encourages straight-line optimal transport paths with smooth velocities
         """
         batch_size = x_1.shape[0]
         device = x_1.device
@@ -757,47 +756,50 @@ class FlowMatchingModel(nn.Module, ABC):
         x_0 = torch.randn_like(x_1)
         
         # LINEAR INTERPOLATION: Optimal transport path (straight line from noise to data)
-        # This enforces the most direct path between distributions
         x_t = (1 - t.view(-1, 1, 1)) * x_0 + t.view(-1, 1, 1) * x_1
         
-        # Apply hard conditioning to interpolated trajectory (like MMD does to x_noisy)
+        # Apply hard conditioning
         x_t = self._apply_hard_conditioning(x_t, hard_conds)
         
-        # True vector field (constant velocity along straight line)
+        # True vector field
         u_t = x_1 - x_0
         
         # Predicted vector field
         v_pred = self.predict_vector_field(x_t, t, context=context)
         
-        # Apply hard conditioning to prediction (like MMD does to x_recon)
-        # Note: This ensures the model respects boundary conditions
-        #v_pred = self._apply_hard_conditioning(v_pred, hard_conds)
-        
         # MSE loss (main OT objective)
         loss_ot = torch.mean((v_pred - u_t) ** 2)
         
-        # Optional: Add smoothness regularization during training
+        # CURRICULUM VELOCITY SMOOTHNESS REGULARIZATION
         if hasattr(self, 'lambda_smooth_train') and self.lambda_smooth_train > 0:
-            # Smoothness loss on the interpolated trajectories x_t
-            # x_t has shape [batch, horizon, state_dim]
-            # For state_dim = 4 (pos_x, pos_y, vel_x, vel_y), velocity is last 2 dims
-            
-            if self.state_dim == 4:  # 2D planar robot with velocity
-                vel_t = x_t[:, :, 2:]  # [batch, horizon, 2]
-            elif self.state_dim == 6:  # 3D robot with velocity
-                vel_t = x_t[:, :, 3:]  # [batch, horizon, 3]
+            # Compute curriculum weight (gradually increase smoothness)
+            if current_step is not None and total_steps is not None:
+                # Start smoothness at 50% of training, ramp up linearly
+                warmup_start = total_steps * 0.5
+                if current_step < warmup_start:
+                    lambda_smooth_current = 0.0
+                else:
+                    progress = (current_step - warmup_start) / (total_steps - warmup_start)
+                    lambda_smooth_current = self.lambda_smooth_train * progress
             else:
-                # General case: assume second half is velocity
-                vel_t = x_t[:, :, self.state_dim // 2:]
+                lambda_smooth_current = self.lambda_smooth_train
             
-            # Acceleration = change in velocity
-            acc_t = torch.diff(vel_t, dim=1)  # [batch, horizon-1, vel_dim]
-            
-            # Smoothness loss: minimize acceleration magnitude
-            loss_smooth = torch.mean(torch.linalg.norm(acc_t, dim=-1))
-            
-            # Combined loss
-            loss = loss_ot + self.lambda_smooth_train * loss_smooth
+            if lambda_smooth_current > 0:
+                # Extract velocity from PREDICTED vector field v_pred
+                # v_pred has shape [batch, horizon, state_dim]
+                if self.state_dim == 4:  # 2D: [pos_x, pos_y, vel_x, vel_y]
+                    v_vel = v_pred[:, :, 2:]  # [batch, horizon, 2]
+                elif self.state_dim == 6:  # 3D: [pos_x, pos_y, pos_z, vel_x, vel_y, vel_z]
+                    v_vel = v_pred[:, :, 3:]  # [batch, horizon, 3]
+                else:
+                    v_vel = v_pred[:, :, self.state_dim // 2:]
+                
+                # Penalize changes in predicted velocity (acceleration)
+                dv_vel = torch.diff(v_vel, dim=1)  # [batch, horizon-1, vel_dim]
+                loss_smooth = torch.mean(torch.linalg.norm(dv_vel, dim=-1))
+                
+                # Combined loss
+                loss = loss_ot + lambda_smooth_current * loss_smooth
             
             # Debug logging (only occasionally to avoid spam)
             if torch.rand(1).item() < 0.001:  # Log 0.1% of batches

@@ -28,7 +28,7 @@ LR=3e-4
 USE_EMA=true            
 SIGMA_MIN=0.0001         
 WANDB_PROJECT="mmf"
-LAMBDA_SMOOTH=0.0        # NO smoothness in training - use pure OT loss! Apply smoothness guidance at inference if needed. 
+LAMBDA_SMOOTH=0.15        # NO smoothness in training - use pure OT loss! Apply smoothness guidance at inference if needed. 
 
 # UNet architecture parameters 
 UNET_INPUT_DIM=32      

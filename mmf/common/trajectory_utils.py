@@ -25,7 +25,7 @@ SOFTWARE.
 import torch
 from scipy.signal import savgol_filter
 # Project imports.
-from mmd.config.mmd_params import MMDParams as params
+from mmf.config.mmf_params import MMFParams as params
 
 
 def smooth_trajs(trajs, window_size=10, poly_order=2):
@@ -49,6 +49,8 @@ def smooth_trajs(trajs, window_size=10, poly_order=2):
         smoothed_traj = torch.tensor(smoothed_traj).to('cuda')
         smoothed_trajs.append(smoothed_traj)
     return smoothed_trajs
+
+
 
 
 def densify_trajs(trajs, n_points_interp=10):

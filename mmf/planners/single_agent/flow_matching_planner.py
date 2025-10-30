@@ -18,6 +18,7 @@ from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
 from mmf.config.mmf_params import MMFParams as params
 from mmf.utils.loading import load_params_from_yaml
 from torch_robotics.robots import *
+from mmf.models import UNET_DIM_MULTS
 from mmf.trainer.train_loaders import get_dataset, get_model
 from torch_robotics.torch_utils.seed import fix_random_seed
 from torch_robotics.torch_utils.torch_timer import TimerCUDA
@@ -94,12 +95,11 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         )
         
         # Extract objects from the dataset
-        dataset = train_subset.dataset
-        n_support_points = dataset.n_support_points
-        self.env = dataset.env
-        self.robot = dataset.robot
-        self.task = dataset.task
-        self.dataset = dataset
+        self.dataset = train_subset.dataset
+        n_support_points = self.dataset.n_support_points
+        self.env = self.dataset.env
+        self.robot = self.dataset.robot
+        self.task = self.dataset.task
         
         dt = trajectory_duration / n_support_points  # time interval for finite differences
         
@@ -117,16 +117,15 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             sigma_min=args.get('sigma_min', 1e-4),
             loss_type=args.get('loss_type', 'optimal_transport'),
             # Guidance parameters (critical!)
-            use_guidance=True,
+            use_guidance=use_guidance,
             n_guide_steps=n_guide_steps,
             start_guide_fraction=start_guide_fraction,
         )
         
         # UNet configs
-        from mmf.models import UNET_DIM_MULTS
         unet_configs = dict(
-            state_dim=dataset.state_dim,
-            n_support_points=dataset.n_support_points,
+            state_dim=self.dataset.state_dim,
+            n_support_points=self.dataset.n_support_points,
             unet_input_dim=args['unet_input_dim'],
             dim_mults=UNET_DIM_MULTS[args['unet_dim_mults_option']],
         )
@@ -183,7 +182,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                 start_state_pos = q_free[0]
                 goal_state_pos = q_free[1]
 
-                if torch.linalg.norm(start_state_pos - goal_state_pos) > dataset.threshold_start_goal_pos:
+                if torch.linalg.norm(start_state_pos - goal_state_pos) > self.dataset.threshold_start_goal_pos:
                     break
 
         if start_state_pos is None or goal_state_pos is None:
@@ -196,7 +195,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         
         ########
         # Normalize start and goal positions 
-        hard_conds = dataset.get_hard_conditions(torch.vstack((start_state_pos, goal_state_pos)), normalize=True)
+        hard_conds = self.dataset.get_hard_conditions(torch.vstack((start_state_pos, goal_state_pos)), normalize=True)
         context = None
         
         ########
@@ -246,7 +245,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         ########
         # Guiding manager 
         guide = FlowMatchingGuideManager(
-            dataset=dataset,
+            dataset=self.dataset,
             cost=cost_composite,
             clip_grad=True,
             interpolate_trajectories_for_collision=True,

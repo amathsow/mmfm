@@ -50,7 +50,7 @@ def experiment(
     model_class: str = 'FlowMatchingModel',  
     n_flow_steps: int = 25,  
     sigma_min: float = 0.0001,
-    lambda_smooth_train: float = 0.0,  # Smoothness regularization weight during training
+    lambda_smooth_train: float = 0.15,  # Smoothness regularization weight during training
     
     # Loss function options:
     # - 'flow_matching': Standard flow matching loss

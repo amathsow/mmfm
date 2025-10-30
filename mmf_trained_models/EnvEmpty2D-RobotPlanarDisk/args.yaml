@@ -1,11 +1,12 @@
-batch_size: 64
+batch_size: 128
 dataset_subdir: EnvEmpty2D-RobotPlanarDisk
 debug: false
 device: cuda
 ema_decay: 0.995
-git_hash: d6d3989a2e130f4867e5e8cfc2912545fa8e0ccb
+git_hash: b6f4ed05fd0cafa9151400ddacb8e4d0f71bb909
 git_url: git@github.com:amathsow/mmfm.git
 include_velocity: true
+lambda_smooth_train: 0.1
 loss_class: FlowMatchingLoss
 loss_type: optimal_transport
 lr: 0.0003
@@ -19,7 +20,7 @@ step_start_ema: 1000
 steps_til_ckpt: 5000
 steps_til_summary: 1000
 summary_class: SummaryTrajectoryGeneration
-unet_dim_mults_option: 0
+unet_dim_mults_option: 1
 unet_input_dim: 32
 update_ema_every: 10
 use_ema: true
