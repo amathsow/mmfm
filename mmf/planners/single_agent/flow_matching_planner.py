@@ -18,6 +18,7 @@ from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
 from mmf.config.mmf_params import MMFParams as params
 from mmf.utils.loading import load_params_from_yaml
 from torch_robotics.robots import *
+from mmf.models import TemporalUnet
 from mmf.models import UNET_DIM_MULTS
 from mmf.trainer.train_loaders import get_dataset, get_model
 from torch_robotics.torch_utils.seed import fix_random_seed
@@ -130,8 +131,8 @@ class FlowMatchingPlanner(SingleAgentPlanner):
             dim_mults=UNET_DIM_MULTS[args['unet_dim_mults_option']],
         )
         
-        # Create model using get_model (like MPD line 160)
-        from mmf.models import TemporalUnet
+      
+       
         flow_matching_model = get_model(
             model_class='FlowMatchingModel',
             model=TemporalUnet(**unet_configs),
@@ -166,8 +167,9 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         freeze_torch_model_params(self.model)
         # Warmup BEFORE compilation to ensure stable numerical behavior
         
-        self.model = torch.compile(self.model) 
+         
         self.model.warmup(horizon=n_support_points, device=self.device)
+        self.model = torch.compile(self.model)
          ####################################
         # If the args specify a test start and goal, use those.
         if start_state_pos is not None and goal_state_pos is not None:
@@ -256,7 +258,7 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         # Attach guide manager to model (critical for guidance to work!)
         self.model.set_guide_manager(guide)
         
-        t_start_guide = ceil(start_guide_fraction * n_flow_steps)
+        t_start_guide = ceil(start_guide_fraction * self.model.n_flow_steps)
         
         ####################################
         # Store necessary attributes for planning 

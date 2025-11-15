@@ -227,12 +227,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # Plan.
     # ============================
     startt = time.time()
-    if test_config.multi_agent_planner_class == "PP":
-        print(CYAN + "Using Discrete MMF+PP (same approach as MMD+PP)" + RESET)
-        paths_l, num_ct_expansions, trial_success_status, num_collisions_in_solution = \
-            planner.plan(runtime_limit=test_config.runtime_limit)
-    else:
-        paths_l, num_ct_expansions, trial_success_status, num_collisions_in_solution = \
+    paths_l, num_ct_expansions, trial_success_status, num_collisions_in_solution = \
             planner.plan(runtime_limit=test_config.runtime_limit)
     planning_time = time.time() - startt
     print(GREEN, 'Planning times:', planning_time, RESET)
@@ -325,12 +320,12 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 25
+    test_config_single_tile.num_agents = 5
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "PP"  # Or "ECBS" or "XCBS" or "CBS" or "PP".
+    test_config_single_tile.multi_agent_planner_class = "PIBT"  # Or "ECBS" or "XCBS" or "CBS" or "PP".
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
     test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 5  # 3 minutes.
+    test_config_single_tile.runtime_limit = 60 * 10  # 3 minutes.
     test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
     test_config_single_tile.render_animation = True  # Change the `densify_trajs` call above to create nicer animations.
 
@@ -341,10 +336,10 @@ if __name__ == '__main__':
     # ============================
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
-        test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
-        #test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
-        # test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
-        # test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
+        test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         # test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
 
         # Choose starts and goals.

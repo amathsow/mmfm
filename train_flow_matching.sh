@@ -24,11 +24,14 @@ fi
 # Set training parameters 
 BATCH_SIZE=128         
 NUM_TRAIN_STEPS=500000   
-LR=3e-4                 
+LR=3e-4                 # Start with standard LR for new dataset
 USE_EMA=true            
-SIGMA_MIN=0.0001         
-WANDB_PROJECT="mmf"
-LAMBDA_SMOOTH=0.15        # NO smoothness in training - use pure OT loss! Apply smoothness guidance at inference if needed. 
+SIGMA_MIN=0.0001
+LAMBDA_SMOOTH=0.0       # Smoothness regularization (0.0 = disabled)
+USE_SCHEDULER=true      # Cosine annealing LR scheduler
+SCHEDULER_T_MAX=500000  # Anneal over full training
+SCHEDULER_ETA_MIN=3e-6  # Final LR (1% of initial)
+WANDB_PROJECT="mmf" 
 
 # UNet architecture parameters 
 UNET_INPUT_DIM=32      
@@ -46,12 +49,11 @@ echo "  Batch Size: $BATCH_SIZE (MATCHING MMD)"
 echo "  Learning Rate: $LR"
 echo "  Training Steps: $NUM_TRAIN_STEPS"
 echo "  EMA: $USE_EMA"
-echo "  Sigma Min: $SIGMA_MIN"
+echo "  Sigma Min: $SIGMA_MIN (inference)"
 echo "  Smoothness Regularization: $LAMBDA_SMOOTH"
 echo "  Validation: Every 100 steps"
 echo "  Summary: Every 5000 steps"
-echo "  LR Scheduler: Cosine Annealing"
-echo "  Sigma Scheduler: Linear Decay"
+echo "  LR Scheduler: $USE_SCHEDULER (T_max=$SCHEDULER_T_MAX, eta_min=$SCHEDULER_ETA_MIN)"
 echo "  Gradient Clipping: $CLIP_GRAD_NORM (hardcoded in train.py)"
 
 # Activate conda environment
@@ -64,7 +66,7 @@ export PYTHONPATH="${PYTHONPATH}:$(pwd)"
 export HDF5_USE_FILE_LOCKING=FALSE
 
 # Set dataset
-DATASET_SUBDIR="EnvEmpty2D-RobotPlanarDisk"
+DATASET_SUBDIR="EnvDropRegion2D-RobotPlanarDisk"
 
 echo "Training Optimal Transport Flow Matching model on $DATASET_SUBDIR dataset..."
 
@@ -91,6 +93,9 @@ python mmf/scripts/train_flow_matching/train.py \
     --steps_til_summary=1000 \
     --summary_class="SummaryTrajectoryGeneration" \
     --steps_til_ckpt=5000 \
+    --use_scheduler=$USE_SCHEDULER \
+    --scheduler_T_max=$SCHEDULER_T_MAX \
+    --scheduler_eta_min=$SCHEDULER_ETA_MIN \
     --device="cuda" \
     --debug=false \
     --seed=42 \

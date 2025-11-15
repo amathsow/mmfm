@@ -22,15 +22,17 @@ class FlowMatchingLoss:
         self.use_corrected_loss = use_corrected_loss
         self.loss_fn = self.__call__
 
-    def __call__(self, flow_matching_model, input_dict, dataset, hard_conds=None):
+    def __call__(self, flow_matching_model, input_dict, dataset, hard_conds=None, current_step=None, total_steps=None):
         """
-        Compute flow matching loss
+        Compute flow matching loss with curriculum learning support
         
         Args:
             flow_matching_model: The flow matching model
             input_dict: Dictionary containing trajectory data (train_batch_dict)
             dataset: Dataset object for normalization/metadata
             hard_conds: Hard conditioning constraints (optional)
+            current_step: Current training step (for curriculum)
+            total_steps: Total training steps (for curriculum)
             
         Returns:
             loss_dict: Dictionary with loss values
@@ -53,8 +55,13 @@ class FlowMatchingLoss:
             model_input_dict.update(context)
         if hard_conds is not None:
             model_input_dict['hard_conds'] = hard_conds
+        # Pass curriculum parameters
+        if current_step is not None:
+            model_input_dict['current_step'] = current_step
+        if total_steps is not None:
+            model_input_dict['total_steps'] = total_steps
             
-        # FIXED: Call model.loss with correct signature (no use_corrected_loss parameter)
+        # Call model.loss with curriculum parameters
         loss, info = flow_matching_model.loss(model_input_dict, dataset)
         
         # Package loss for the training framework (trainer expects dict)

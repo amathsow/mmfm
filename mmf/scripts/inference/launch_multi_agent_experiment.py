@@ -22,10 +22,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 """
 # Standard imports.
+import os
+import sys
+from datetime import datetime
+import time
+
+# Add paths
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../..', 'mmd'))
 
 # Project includes.
+from mmd.common.experiments import MultiAgentPlanningExperimentConfig
 from mmd.common.experiments.experiment_utils import *
-from inference_multi_agent import run_multi_agent_trial
+from mmf.scripts.inference.inference_multi_agent import run_multi_agent_trial
 
 
 def run_multi_agent_experiment(experiment_config: MultiAgentPlanningExperimentConfig):

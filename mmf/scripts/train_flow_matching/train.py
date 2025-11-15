@@ -43,14 +43,14 @@ os.environ["HDF5_USE_FILE_LOCKING"] = "FALSE"
 @single_experiment_yaml
 def experiment(
     # Dataset 
-    dataset_subdir: str = 'EnvEmpty2D-RobotPlanarDisk',
+    dataset_subdir: str = 'EnvDropRegion2D-RobotPlanarDisk',
     include_velocity: bool = True,
 
     # Flow Matching Model 
     model_class: str = 'FlowMatchingModel',  
     n_flow_steps: int = 25,  
     sigma_min: float = 0.0001,
-    lambda_smooth_train: float = 0.15,  # Smoothness regularization weight during training
+    lambda_smooth_train: float = 0.0,  # Smoothness regularization weight during training
     
     # Loss function options:
     # - 'flow_matching': Standard flow matching loss
@@ -78,7 +78,12 @@ def experiment(
     # Monitoring 
     steps_til_summary: int = 1000,    
     summary_class: str = 'SummaryTrajectoryGeneration',
-    steps_til_ckpt: int = 5000,      
+    steps_til_ckpt: int = 5000,
+    
+    # Learning rate scheduler
+    use_scheduler: bool = False,
+    scheduler_T_max: int = 500000,
+    scheduler_eta_min: float = 3e-6,
 
     # System
     device: str = 'cuda',
@@ -196,6 +201,10 @@ def experiment(
         ema_decay=ema_decay,
         step_start_ema=step_start_ema,
         update_ema_every=update_ema_every,
+        # LR scheduler parameters
+        use_scheduler=use_scheduler,
+        scheduler_T_max=scheduler_T_max,
+        scheduler_eta_min=scheduler_eta_min,
         debug=debug,
         tensor_args=tensor_args,
         # WandB parameters
