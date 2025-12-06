@@ -16,7 +16,7 @@ class MMFParams:
     # NOTE: Guidance strength controlled by weight_grad_cost_* parameters below (not a separate scale)  
     trajectory_duration = 5.0  
     device = 'cuda'
-    debug = True
+    debug = False
     seed = 18
     # ODE Integration Methods:
     # Custom implementations: 'euler' (fast), 'rk4' (recommended), 'rkf45' (high accuracy)

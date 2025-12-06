@@ -31,7 +31,7 @@ from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_l
 from mmf.utils.trajectory_utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
-from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT
+from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT, FMOFR
 from mmf.planners.single_agent import FlowMatchingPlanner
 from mmf.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
 from mmf.common.conflicts import VertexConflict, PointConflict, EdgeConflict
@@ -215,6 +215,8 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         multi_agent_planner_class = PrioritizedPlanning
     elif test_config.multi_agent_planner_class == "PIBT":
         multi_agent_planner_class = PIBT
+    elif test_config.multi_agent_planner_class == "FMOFR":
+        multi_agent_planner_class = FMOFR
     else:
         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
     planner = multi_agent_planner_class(low_level_planner_l,
@@ -305,7 +307,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # Render.
     # ============================
     exp_name = f'mmf_single_trial'
-    if trial_success_status and len(paths_l) > 0:
+    if trial_success_status or len(paths_l) > 0:
         planner.render_paths(paths_l,
                              output_fpath=os.path.join(results_dir, f'{exp_name}.gif'),
                              animation_duration=0,
@@ -322,10 +324,10 @@ if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
     test_config_single_tile.num_agents = 5
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "PIBT"  # Or "ECBS" or "XCBS" or "CBS" or "PP".
+    test_config_single_tile.multi_agent_planner_class = "FMOFR"  # "PIBT", "FMOFR", "PP", "CBS"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
     test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 10  # 3 minutes.
+    test_config_single_tile.runtime_limit = 60 * 60  # 3 minutes.
     test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
     test_config_single_tile.render_animation = True  # Change the `densify_trajs` call above to create nicer animations.
 
@@ -336,8 +338,8 @@ if __name__ == '__main__':
     # ============================
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
-        #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
-        test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
+        test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         # test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
