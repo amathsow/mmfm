@@ -39,6 +39,11 @@ class MMFParams:
     weight_grad_cost_smoothness = 8e-2
     weight_grad_cost_constraints = 2e-1
     weight_grad_cost_soft_constraints = 2e-2
+
+    #weight_grad_cost_collision = 2e-2
+    #weight_grad_cost_smoothness = 8e-2
+    #weight_grad_cost_constraints = 2e-1
+    #weight_grad_cost_soft_constraints = 2e-2
     
     
 

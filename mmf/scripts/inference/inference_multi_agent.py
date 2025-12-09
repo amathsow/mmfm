@@ -31,7 +31,7 @@ from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_l
 from mmf.utils.trajectory_utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
-from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT, FMOFR
+from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT, FMPBS, PaPSPlanner, LaCAM, FMRMPPlanner
 from mmf.planners.single_agent import FlowMatchingPlanner
 from mmf.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
 from mmf.common.conflicts import VertexConflict, PointConflict, EdgeConflict
@@ -215,8 +215,14 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         multi_agent_planner_class = PrioritizedPlanning
     elif test_config.multi_agent_planner_class == "PIBT":
         multi_agent_planner_class = PIBT
-    elif test_config.multi_agent_planner_class == "FMOFR":
-        multi_agent_planner_class = FMOFR
+    elif test_config.multi_agent_planner_class in ["FMOFR", "FMPBS"]:
+        multi_agent_planner_class = FMPBS
+    elif test_config.multi_agent_planner_class == "PaPS":
+        multi_agent_planner_class = PaPSPlanner
+    elif test_config.multi_agent_planner_class == "LaCAM":
+        multi_agent_planner_class = LaCAM
+    elif test_config.multi_agent_planner_class == "FMRMP":
+        multi_agent_planner_class = FMRMPPlanner
     else:
         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
     planner = multi_agent_planner_class(low_level_planner_l,
@@ -321,15 +327,26 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
                                  animation_duration=10)
 
 if __name__ == '__main__':
+    import argparse
+    parser = argparse.ArgumentParser(description='Multi-agent planning inference')
+    parser.add_argument('--num_agents', type=int, default=20, help='Number of agents')
+    parser.add_argument('--planner', type=str, default='FMPBS', 
+                        choices=['CBS', 'PP', 'PIBT', 'FMPBS', 'PaPS', 'LaCAM', 'FMRMP'],
+                        help='Multi-agent planner to use')
+    parser.add_argument('--env', type=str, default='EnvEmpty2D-RobotPlanarDisk',
+                        help='Environment model ID')
+    parser.add_argument('--no_animation', action='store_true', help='Disable animation rendering')
+    args = parser.parse_args()
+    
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 5
+    test_config_single_tile.num_agents = args.num_agents
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "FMOFR"  # "PIBT", "FMOFR", "PP", "CBS"
-    test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
+    test_config_single_tile.multi_agent_planner_class = args.planner  # CBS, PP, PIBT, FMPBS, PaPS, LaCAM, FMRMP
+    test_config_single_tile.single_agent_planner_class = "FlowMatching"
     test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 60  # 3 minutes.
+    test_config_single_tile.runtime_limit = 60 * 60  # 1 hour
     test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    test_config_single_tile.render_animation = True  # Change the `densify_trajs` call above to create nicer animations.
+    test_config_single_tile.render_animation = not args.no_animation
 
     example_type = "single_tile"
     # example_type = "multi_tile"
