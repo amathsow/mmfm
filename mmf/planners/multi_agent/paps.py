@@ -122,9 +122,11 @@ class PaPSPlanner:
         self.num_priority_orderings_tried = 0
         self.num_fm_calls = 0
 
-        # Parameters
-        self.top_k_paths = 1  # Number of path alternatives per agent (1 = only best, like PP)
-        self.max_priority_changes = 10  # Max priority ordering changes
+        # Parameters (can be overridden via kwargs)
+        self.top_k_paths = kwargs.get('top_k_paths', 1)  # Number of path alternatives per agent
+        self.max_priority_changes = kwargs.get('max_priority_changes',5)  # Max priority ordering changes
+        
+        print(f"{CYAN}PaPS Config: top_k_paths={self.top_k_paths}, max_priority_changes={self.max_priority_changes}{RESET}")
 
     def plan(self, runtime_limit: float = 900, **kwargs):
         """
@@ -280,14 +282,18 @@ class PaPSPlanner:
 
                 # Optionally explore top-k alternative paths for diversity
                 if self.top_k_paths > 1:
-                    # Get collision-free trajectory indices
-                    free_idxs = planner_output.trajs_final_free_idxs.cpu().numpy()
+                    # Get collision-free trajectory indices (keep on same device)
+                    free_idxs = planner_output.trajs_final_free_idxs
                     num_alternatives = min(self.top_k_paths - 1, len(free_idxs) - 1)
+                    
+                    # Convert idx_best_traj to int for comparison
+                    best_idx_val = idx_best_traj.item() if isinstance(idx_best_traj, torch.Tensor) else idx_best_traj
 
-                    for i, idx in enumerate(free_idxs):
+                    for i in range(len(free_idxs)):
                         if i >= num_alternatives:
                             break
-                        if idx == idx_best_traj:
+                        idx = free_idxs[i].item()  # Convert to Python int
+                        if idx == best_idx_val:
                             continue  # Skip best path (already added)
 
                         alt_path = planner_output.trajs_final[idx].squeeze(0)

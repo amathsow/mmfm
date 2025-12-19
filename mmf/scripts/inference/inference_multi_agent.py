@@ -216,8 +216,9 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     elif test_config.multi_agent_planner_class == "PIBT":
         multi_agent_planner_class = PIBT
     elif test_config.multi_agent_planner_class in ["FMOFR", "FMPBS"]:
+        # Backward-compat: "FMOFR" is now implemented by FM-PBS
         multi_agent_planner_class = FMPBS
-    elif test_config.multi_agent_planner_class == "PaPS":
+    elif test_config.multi_agent_planner_class in ["PaPS", "PaPs", "PAPS"]:
         multi_agent_planner_class = PaPSPlanner
     elif test_config.multi_agent_planner_class == "LaCAM":
         multi_agent_planner_class = LaCAM
@@ -327,26 +328,15 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
                                  animation_duration=10)
 
 if __name__ == '__main__':
-    import argparse
-    parser = argparse.ArgumentParser(description='Multi-agent planning inference')
-    parser.add_argument('--num_agents', type=int, default=20, help='Number of agents')
-    parser.add_argument('--planner', type=str, default='FMPBS', 
-                        choices=['CBS', 'PP', 'PIBT', 'FMPBS', 'PaPS', 'LaCAM', 'FMRMP'],
-                        help='Multi-agent planner to use')
-    parser.add_argument('--env', type=str, default='EnvEmpty2D-RobotPlanarDisk',
-                        help='Environment model ID')
-    parser.add_argument('--no_animation', action='store_true', help='Disable animation rendering')
-    args = parser.parse_args()
-    
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = args.num_agents
+    test_config_single_tile.num_agents = 10
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = args.planner  # CBS, PP, PIBT, FMPBS, PaPS, LaCAM, FMRMP
-    test_config_single_tile.single_agent_planner_class = "FlowMatching"
+    test_config_single_tile.multi_agent_planner_class = "PaPS"  # "PIBT", "FMPBS", "PP", "CBS", "PaPS", "LaCAM", "FMRMP"
+    test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
     test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 60  # 1 hour
+    test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes.
     test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    test_config_single_tile.render_animation = not args.no_animation
+    test_config_single_tile.render_animation = True  # Change the `densify_trajs` call above to create nicer animations.
 
     example_type = "single_tile"
     # example_type = "multi_tile"
@@ -355,9 +345,9 @@ if __name__ == '__main__':
     # ============================
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
-        test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
-        #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
+        test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         # test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
 
