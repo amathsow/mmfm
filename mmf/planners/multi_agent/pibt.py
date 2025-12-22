@@ -1,20 +1,38 @@
 """
 Enhanced PIBT (EPIBT) + Flow Matching Planner
 
+Based on: "Enhancing PIBT via multi-action operations" 
+          Yukhnevich & Andreychuk, League of Robot Runners 2024 Winner
+          https://expo25.leagueofrobotrunners.org/resources/No-Man-Sky.pdf
+
 This implementation combines:
-1. Enhanced PIBT's multi-action operations for better collision resolution
-2. Flow Matching trajectory generation for smooth, learned trajectories  
+1. EPIBT's multi-action operations (length 3-5) for better collision resolution
+2. Flow Matching trajectory generation for smooth, learned trajectory guidance
 3. Priority inheritance with backtracking for decentralized coordination
-4. Continuous space handling via FM segments
+4. Step-by-step planning (NOT full trajectory replanning)
 
-Key features (based on "Enhancing PIBT via multi-action operations"):
-- Multi-action operations (length 3-5) instead of single steps
-- Better collision resolution in congested areas
-- Enhanced priority inheritance for complex conflicts
-- Integration with Flow Matching for continuous trajectory planning
-- Maintains PIBT's scalability (thousands of agents in milliseconds)
+Key EPIBT features:
+- Multi-action operations: Instead of single steps, plans sequences of 3-5 actions
+- Smart distance heuristic: (dist_to_goal + depth) with FRW tie-breaking
+- Revisit limit (EPIBT_REVISIT_VALUE=3): Prevents infinite loops
+- Priority inheritance: Agents can "push" lower-priority blocking agents
 
-Reference: https://expo25.leagueofrobotrunners.org/resources/No-Man-Sky.pdf
+Algorithm per timestep:
+1. Sort agents by priority (robot_power)
+2. For each agent, call funcPIBT to propose an operation
+3. funcPIBT resolves conflicts via priority inheritance (recursive)
+4. All agents execute their moves simultaneously
+
+Differences from PP/CBS:
+- EPIBT is REACTIVE (one step at a time), not complete-path planning
+- Conflicts resolved immediately via priority inheritance
+- No "replanning" that could introduce new conflicts
+- Scales to thousands of agents in milliseconds
+
+FM Integration:
+- Flow Matching provides initial trajectory segments for guidance
+- Operations extracted from FM segments when available
+- Falls back to simple goal-directed operations when needed
 """
 
 import os
@@ -287,132 +305,130 @@ class PIBT:
     
     def plan(self, runtime_limit=1000, **kwargs):
         """
-        PIBT planning using SearchState and batch path generation (similar to PP/CBS).
+        True EPIBT planning: Step-by-step coordination using funcPIBT.
+        
+        Based on "Enhancing PIBT via multi-action operations" (Yukhnevich & Andreychuk):
+        - Plans ONE operation (3-5 steps) at a time, not full trajectories
+        - Uses priority inheritance to resolve conflicts immediately
+        - Conflicts cannot increase because they're resolved each step
         
         Process:
-        1. Plan all agents initially without constraints
-        2. Check for conflicts
-        3. Replan conflicting agents by priority (PIBT style)
-        4. Higher priority agents' paths become constraints for lower priority
+        1. Generate initial FM segments for each agent (guidance)
+        2. Run EPIBT coordination step-by-step
+        3. At each step: funcPIBT resolves conflicts via priority inheritance
+        4. Build trajectories incrementally
         """
         start_time = time.time()
         success_status = TrialSuccessStatus.UNKNOWN
         
-        # Create root SearchState (like CBS/PP)
-        root = SearchState([], [])
-        
-        # Step 1: Initial planning for all agents (no constraints)
-        print(f"{CYAN}Initial planning for all agents...{RESET}")
+        # Step 1: Generate initial FM segments for guidance (one-time FM calls)
+        print(f"{CYAN}EPIBT: Generating initial FM segments for guidance...{RESET}")
         for i in range(self.num_agents):
-            # Plan without constraints
-            planner_output = self.low_level_planner_l[i](
-                self.start_state_pos_l[i],
-                self.goal_state_pos_l[i],
-                constraints_l=[],
-                **kwargs
-            )
-            
-            # Check for planning failure
-            if planner_output.trajs_final_free_idxs.shape[0] == 0:
-                print(f"{RED}Failed to find valid paths for agent {i}{RESET}")
-                success_status = TrialSuccessStatus.FAIL_NO_SOLUTION
-                break
-            
-            # Update root node (like CBS/PP)
-            root.path_bl.append(planner_output.trajs_final)
-            ix_best_traj = planner_output.idx_best_traj
-            root.ix_best_path_in_batch_l.append(ix_best_traj)
-            
+            if not self.robot_states[i].is_at_goal:
+                success = self._generate_segment(i, global_time=0)
+                if not success:
+                    print(f"{YELLOW}Warning: Could not generate segment for agent {i}{RESET}")
+        
+        # Step 2: Run EPIBT coordination step-by-step
+        # Track full position history for each agent
+        position_history = [[self.robot_states[i].position.clone()] for i in range(self.num_agents)]
+        velocity_history = [[self.robot_states[i].velocity.clone()] for i in range(self.num_agents)]
+        
+        timestep = 0
+        max_timesteps = self.segment_length * 2  # Allow extra time for complex scenarios
+        
+        # Track progress for early termination
+        agents_at_goal_count = sum(1 for s in self.robot_states if s.is_at_goal)
+        stall_counter = 0
+        max_stall = 20  # Max steps without progress
+        
+        print(f"{CYAN}EPIBT: Starting step-by-step coordination...{RESET}")
+        
+        # Debug: Check initial segments
+        for i in range(self.num_agents):
+            seg = self.robot_states[i].current_segment
+            if seg is not None:
+                print(f"  Agent {i}: FM segment with {len(seg.positions)} positions")
+            else:
+                print(f"  Agent {i}: No FM segment!")
+        
+        while timestep < max_timesteps:
             # Check runtime limit
             if time.time() - start_time > runtime_limit:
-                print(f"{YELLOW}Runtime limit reached in initial planning{RESET}")
-                success_status = TrialSuccessStatus.FAIL_RUNTIME_LIMIT
-                break
-        
-        if success_status == TrialSuccessStatus.UNKNOWN:
-            # Update cost and find conflicts
-            root.update_g_l2()
-            root.conflict_l = self.get_conflicts(root)
-            print(f"{CYAN}Root created: {len(root.conflict_l)} conflicts found{RESET}")
-        
-        # Step 2: Iterative conflict resolution with PIBT priorities
-        iteration = 0
-        max_iterations = 100
-        state = root
-        
-        while iteration < max_iterations and success_status == TrialSuccessStatus.UNKNOWN:
-            if time.time() - start_time > runtime_limit:
-                print(f"{YELLOW}Runtime limit after {iteration} iterations{RESET}")
+                print(f"{YELLOW}EPIBT: Runtime limit reached at timestep {timestep}{RESET}")
                 success_status = TrialSuccessStatus.FAIL_RUNTIME_LIMIT
                 break
             
-            # Check if conflicts resolved
-            if len(state.conflict_l) == 0:
-                print(f"{GREEN}No conflicts found after {iteration} iterations{RESET}")
+            # Check if all agents at goal
+            current_at_goal = sum(1 for s in self.robot_states if s.is_at_goal)
+            if current_at_goal == self.num_agents:
+                print(f"{GREEN}EPIBT: All {self.num_agents} agents reached goal at timestep {timestep}{RESET}")
                 success_status = TrialSuccessStatus.SUCCESS
                 break
             
-            print(f"{CYAN}Iteration {iteration}: Found {len(state.conflict_l)} conflicts{RESET}")
+            # Check for progress (stall detection)
+            if current_at_goal > agents_at_goal_count:
+                agents_at_goal_count = current_at_goal
+                stall_counter = 0
+            else:
+                stall_counter += 1
+                if stall_counter >= max_stall:
+                    print(f"{YELLOW}EPIBT: Stalled for {max_stall} steps, terminating{RESET}")
+                    break
             
-            # Get conflicting agents from conflicts
-            conflicting_agents = set()
-            for conflict in state.conflict_l:
-                if hasattr(conflict, 'agent_ids') and len(conflict.agent_ids) == 2:
-                    conflicting_agents.add(conflict.agent_ids[0])
-                    conflicting_agents.add(conflict.agent_ids[1])
+            # EPIBT step: coordinate all agents for this timestep
+            # This uses funcPIBT with priority inheritance!
+            self.step()
             
-            # Sort conflicting agents by priority (highest priority first - PIBT style)
-            # Use robot power for priority (EPIBT style)
-            priority_order = sorted(list(conflicting_agents), 
-                                  key=lambda i: (self.robot_power[i], i), 
-                                  reverse=True)
+            # Record positions and velocities after step
+            for i in range(self.num_agents):
+                position_history[i].append(self.robot_states[i].position.clone())
+                velocity_history[i].append(self.robot_states[i].velocity.clone())
             
-            print(f"{CYAN}Replanning agents by priority: {priority_order}{RESET}")
+            # Check for segment exhaustion and regenerate if needed
+            self._check_and_replan(timestep + 1)
             
-            # Replan agents in priority order
-            for agent_id in priority_order:
-                # Create soft constraints from higher priority agents' paths
-                soft_constraint_l = self.create_soft_constraints_from_other_agents_paths(state, agent_id)
-                
-                # Replan this agent with constraints
-                planner_output = self.low_level_planner_l[agent_id](
-                    self.start_state_pos_l[agent_id],
-                    self.goal_state_pos_l[agent_id],
-                    constraints_l=soft_constraint_l,
-                    **kwargs
-                )
-                
-                if planner_output.trajs_final_free_idxs.shape[0] > 0:
-                    # Update state with new path
-                    state.path_bl[agent_id] = planner_output.trajs_final
-                    state.ix_best_path_in_batch_l[agent_id] = planner_output.idx_best_traj
-                else:
-                    print(f"{YELLOW}Failed to replan agent {agent_id}{RESET}")
+            # Progress logging with move count
+            if timestep % 10 == 0 or timestep < 5:
+                # Count how many agents actually moved
+                moves_this_step = sum(1 for i in range(self.num_agents) 
+                                     if len(position_history[i]) >= 2 and 
+                                     torch.norm(position_history[i][-1] - position_history[i][-2]).item() > 1e-6)
+                print(f"  Step {timestep}: {current_at_goal}/{self.num_agents} at goal, {moves_this_step} moved")
             
-            # Update cost and conflicts
-            state.update_g_l2()
-            state.conflict_l = self.get_conflicts(state)
-            
-            iteration += 1
+            timestep += 1
         
-        # Extract best paths from state (like CBS/PP)
-        best_path_l = [state.path_bl[i][ix_best_path_in_batch].squeeze(0) 
-                      for i, ix_best_path_in_batch in enumerate(state.ix_best_path_in_batch_l)]
+        # Step 3: Convert position/velocity history to trajectories
+        print(f"{CYAN}EPIBT: Building final trajectories...{RESET}")
+        planned_trajectories = []
         
-        # Pad paths to same length
-        planned_trajectories = global_pad_paths(best_path_l, self.start_time_l)
+        for i in range(self.num_agents):
+            # Stack positions and velocities
+            positions = torch.stack(position_history[i])  # [T, 2]
+            velocities = torch.stack(velocity_history[i])  # [T, 2]
+            
+            # Combine into full state trajectory [T, 4]
+            trajectory = torch.cat([positions, velocities], dim=-1)
+            planned_trajectories.append(trajectory)
         
-        # Count collisions
-        num_collisions = len(state.conflict_l)
+        # Pad all trajectories to same length
+        planned_trajectories = global_pad_paths(planned_trajectories, self.start_time_l)
         
+        # Count final collisions
+        num_collisions = self._count_collisions(planned_trajectories)
+        
+        # Determine success status
         if success_status == TrialSuccessStatus.UNKNOWN:
-            success_status = (TrialSuccessStatus.SUCCESS if num_collisions == 0 
-                            else TrialSuccessStatus.FAIL_COLLISION_AGENTS)
+            if num_collisions == 0:
+                success_status = TrialSuccessStatus.SUCCESS
+            else:
+                success_status = TrialSuccessStatus.FAIL_COLLISION_AGENTS
         
         planning_time = time.time() - start_time
-        print(f"{GREEN}Completed: {planning_time:.2f}s, {num_collisions} collisions, {iteration} iterations{RESET}")
+        print(f"{GREEN}EPIBT Completed: {planning_time:.2f}s, {timestep} steps, "
+              f"{agents_at_goal_count}/{self.num_agents} at goal, {num_collisions} collisions{RESET}")
         
-        return planned_trajectories, iteration, success_status, num_collisions
+        return planned_trajectories, timestep, success_status, num_collisions
     
     def get_conflicts(self, state: SearchState) -> List[Conflict]:
         """
@@ -521,16 +537,28 @@ class PIBT:
         return agent_constraint_l
     
     def step(self) -> None:
-        """EPIBT coordination step: assign next positions for all agents."""
+        """
+        EPIBT coordination step: assign next positions for all agents.
+        
+        This is the core EPIBT algorithm:
+        1. Sort agents by priority (robot_power)
+        2. Each agent calls funcPIBT to propose an operation
+        3. funcPIBT uses priority inheritance to resolve conflicts
+        4. All agents execute their moves simultaneously
+        """
         
         # EPIBT: Increment visited counter for new iteration
         self.visited_counter += 1
         
-        # Reset planning state
+        # Reset planning state for this step
         for state in self.robot_states:
             state.is_planned = False
             state.next_position = None
             state.next_velocity = None
+        
+        # Reset current visited tracking
+        for i in range(self.num_agents):
+            self.curr_visited[i] = 0
         
         # EPIBT: Sort agents by robot power (higher power = higher priority)
         agent_order = sorted(range(self.num_agents), 
@@ -546,10 +574,11 @@ class PIBT:
                     self.inheritance_priority = self.robot_states[i].priority
                     self.recursion_counter = 0
                     
-                    # Call funcPIBT to plan next move
+                    # Call funcPIBT to plan next move with priority inheritance
                     self.funcPIBT(i)
     
-        # Execute moves (EPIBT-style with multi-action operations)
+        # Execute moves simultaneously (EPIBT-style)
+        moves_made = 0
         for i, state in enumerate(self.robot_states):
             if not state.is_at_goal:
                 if state.next_position is not None:
@@ -559,8 +588,11 @@ class PIBT:
                     if state.next_velocity is not None:
                         state.velocity = state.next_velocity.clone()
                     
-                    # Update distance traveled
-                    state.total_distance_traveled += torch.norm(state.position - old_pos).item()
+                    # Track movement
+                    move_dist = torch.norm(state.position - old_pos).item()
+                    if move_dist > 1e-6:
+                        moves_made += 1
+                    state.total_distance_traveled += move_dist
                     
                     # Advance segment index if using segment
                     if state.current_segment is not None:
@@ -583,21 +615,30 @@ class PIBT:
                     # Clear any ongoing operations
                     state.current_operation = None
                     state.operation_step = 0
+                    state.current_segment = None
                     print(f"{GREEN}Agent {i} reached goal!{RESET}")
     
     def funcPIBT(self, agent_id: int, visited: Set[int] = None) -> bool:
         """
         Enhanced PIBT function with EPIBT-style logic.
         
-        Features:
-        - Revisit limit to prevent infinite loops
-        - Priority inheritance with backtracking
-        - Smart distance-based operation selection
+        Based on "Enhancing PIBT via multi-action operations":
+        - Uses multi-action operations (length 3-5) instead of single steps
+        - Revisit limit (EPIBT_REVISIT_VALUE=3) prevents infinite loops
+        - Priority inheritance with backtracking for conflict resolution
+        - Smart distance-based operation selection with FRW tie-breaking
+        
+        Args:
+            agent_id: Agent to plan for
+            visited: Set of agents already in this call stack (for cycle detection)
+            
+        Returns:
+            True if agent successfully planned a move, False otherwise
         """
         if visited is None:
             visited = set()
         
-        # EPIBT revisit limit check
+        # EPIBT revisit limit check - reset counter on new iteration
         if self.visited[agent_id] != self.visited_counter:
             self.visited_num[agent_id] = 0
         
@@ -605,51 +646,108 @@ class PIBT:
         self.visited[agent_id] = self.visited_counter
         self.curr_visited[agent_id] = self.visited_counter
         
-        # Check revisit limit (EPIBT style)
-        if self.visited_num[agent_id] >= self.epibt_revisit_limit:
+        # Check revisit limit (EPIBT style) - prevents infinite recursion
+        if self.visited_num[agent_id] > self.epibt_revisit_limit:
             return False
         
+        # Cycle detection in current call stack
         if agent_id in visited:
             return False
         
         state = self.robot_states[agent_id]
         
+        # Already planned or at goal - success
         if state.is_planned or state.is_at_goal:
             return True
+        
+        # EPIBT: Continue existing multi-action operation if one is in progress
+        if state.current_operation is not None and state.operation_step < state.current_operation.length:
+            # Use next position from existing operation
+            next_pos = state.current_operation.positions[state.operation_step]
+            next_vel = state.current_operation.velocities[state.operation_step]
+            
+            # Check if this position is still valid (no new conflicts)
+            if self._is_valid_position(next_pos):
+                conflicting = self._get_occupying_agent(next_pos, agent_id)
+                if conflicting is None:
+                    state.next_position = next_pos.clone()
+                    state.next_velocity = next_vel.clone()
+                    state.is_planned = True
+                    return True
+            # If not valid, fall through to get new operation
+            state.current_operation = None
+            state.operation_step = 0
         
         visited.add(agent_id)
         
         # Get candidate multi-action operations (sorted by smart distance)
         operations = self._get_candidates(agent_id)
         
-        # Try each operation in order of smart distance
-        for operation in operations:
-            # Validate entire operation sequence
+        # Debug: show candidate count
+        if self.visited_counter <= 2 and agent_id == 0:
+            print(f"    Agent {agent_id}: {len(operations)} candidate operations")
+        
+        # Try each operation in order of smart distance (best first)
+        for op_idx, operation in enumerate(operations):
+            # Validate entire operation sequence (no environment collisions)
             if not self._is_valid_operation(agent_id, operation):
+                if self.visited_counter <= 2 and agent_id == 0:
+                    print(f"      Op {op_idx}: INVALID (env collision)")
                 continue
             
             # Check for conflicts with other agents
             conflicting_agents = self._get_conflicting_agents(agent_id, operation)
+            
+            if self.visited_counter <= 2 and agent_id == 0:
+                if conflicting_agents:
+                    print(f"      Op {op_idx}: conflicts with agents {conflicting_agents}")
+                else:
+                    print(f"      Op {op_idx}: NO conflicts! Positions: {[p.tolist() for p in operation.positions[:2]]}")
             
             # Try to resolve conflicts through priority inheritance (EPIBT style)
             conflicts_resolved = True
             for other_agent_id in conflicting_agents:
                 other_state = self.robot_states[other_agent_id]
                 
-                if other_state.is_planned or other_state.is_at_goal:
+                # If other agent is already planned or at goal, we can't move them
+                if other_state.is_planned:
                     conflicts_resolved = False
                     break
                 
-                # EPIBT priority inheritance check
-                if (self.curr_visited[other_agent_id] == self.visited_counter or  # Already building
-                    (self.visited[other_agent_id] == self.visited_counter and 
-                     self.visited_num[other_agent_id] >= self.epibt_revisit_limit) or  # Revisit limit
-                    other_state.priority <= self.inheritance_priority):  # Priority inheritance
+                if other_state.is_at_goal:
+                    # Agent at goal stays put - we need different operation
                     conflicts_resolved = False
                     break
                 
-                # Priority inheritance - try to move conflicting agent
-                if not self.funcPIBT(other_agent_id, visited):
+                # EPIBT priority inheritance checks:
+                # 1. Already being built in this iteration (cycle)
+                if self.curr_visited[other_agent_id] == self.visited_counter:
+                    conflicts_resolved = False
+                    break
+                
+                # 2. Hit revisit limit
+                if (self.visited[other_agent_id] == self.visited_counter and 
+                    self.visited_num[other_agent_id] >= self.epibt_revisit_limit):
+                    conflicts_resolved = False
+                    break
+                
+                # 3. Priority inheritance: only push agents with HIGHER priority value
+                #    (lower priority agents should yield to us)
+                if other_state.priority <= self.inheritance_priority:
+                    # Other agent has lower or equal priority - they should move for us
+                    # Try to make them move via recursive funcPIBT
+                    old_inheritance = self.inheritance_priority
+                    self.inheritance_priority = other_state.priority  # Inherit their priority
+                    
+                    success = self.funcPIBT(other_agent_id, visited.copy())
+                    
+                    self.inheritance_priority = old_inheritance  # Restore
+                    
+                    if not success:
+                        conflicts_resolved = False
+                        break
+                else:
+                    # Other agent has higher priority - we should yield
                     conflicts_resolved = False
                     break
             
@@ -669,48 +767,60 @@ class PIBT:
                 state.next_velocity = torch.zeros(2, **self.tensor_args)
             
             state.is_planned = True
+            self.curr_visited[agent_id] = 0  # Clear - we're done building
             return True
         
-        # Failed: stay in place
+        # All operations failed: stay in place (wait action)
         self.curr_visited[agent_id] = 0
         state.next_position = state.position.clone()
         state.next_velocity = torch.zeros(2, **self.tensor_args)
         state.is_planned = True
+        state.time_at_current_position += 1  # Track waiting time
         return False
     
     def _get_smart_distance(self, agent_id: int, operation: Operation) -> float:
         """
         Calculate smart distance (EPIBT style).
         
-        Considers operation depth and distance to goal from final position.
+        Primary metric: Progress toward goal (negative = good, positive = bad)
+        Secondary: Tie-breaking with operation weight (Forward > Rotation > Wait)
+        
         Lower is better.
         """
         state = self.robot_states[agent_id]
         
         if state.is_at_goal:
-            return 0.0
+            return -1e6  # Already at goal - best possible
         
-        # Get distance to goal from final position
+        # Current distance to goal
+        current_dist = self.dist_tables[agent_id].get(state.position)
+        
+        # Distance to goal from final position of operation
         if len(operation.positions) > 0:
             final_pos = operation.positions[-1]
-            dist_to_goal = self.dist_tables[agent_id].get(final_pos)
+            final_dist = self.dist_tables[agent_id].get(final_pos)
         else:
-            dist_to_goal = self.dist_tables[agent_id].get(state.position)
+            final_dist = current_dist
         
-        # Add operation depth penalty
-        op_depth = operation.length
+        # Progress = how much closer we get to goal (positive = good)
+        progress = current_dist - final_dist
         
-        # Check if goal is reached within operation
+        # Check if goal is reached within operation - maximum progress
         for i, pos in enumerate(operation.positions):
             if torch.norm(pos - state.goal).item() < self.goal_tolerance:
-                dist_to_goal = i  # Reached goal at step i
+                progress = current_dist  # Full progress to goal
                 break
         
-        # Smart distance formula (EPIBT style)
-        # dist = (distance_to_goal + depth) * scale - operation_index
-        # We use operation weight as a proxy for operation_index (for tie-breaking)
+        # Smart distance: lower is better
+        # - Negate progress (more progress = lower score)
+        # - Subtract operation weight for tie-breaking
         operation_weight = self._get_operation_weight(operation)
-        smart_dist = (dist_to_goal + op_depth) * 100.0 - operation_weight
+        
+        # Heavy penalty for no progress (wait)
+        if progress < 0.01:  # Essentially no progress
+            smart_dist = 1000.0 - operation_weight  # Very high = bad
+        else:
+            smart_dist = -progress * 100.0 - operation_weight  # Negative = good
         
         return smart_dist
     
@@ -751,19 +861,41 @@ class PIBT:
         """
         Get candidate multi-action operations for agent (EPIBT-style).
         
-        Sorted by smart distance (EPIBT heuristic) with tie-breaking:
-        Forward > Rotation > Wait (FRW)
+        Priority order:
+        1. FM segment operations (obstacle-aware, learned trajectories)
+        2. Simple operations toward goal (fast but may hit obstacles)
+        3. Wait operation (last resort)
         
-        Key optimization: Only use FM segment if available, otherwise generate
-        simple operations without expensive FM calls.
+        Sorted by smart distance with FRW tie-breaking.
         """
         state = self.robot_states[agent_id]
         operations = []
         
-        # Operation 1: Wait operation (stay in place) - always available
+        # Priority 1: Multi-action operations from FM segment (PREFERRED)
+        # FM trajectories are obstacle-aware - they avoid the environment obstacles
+        fm_ops_found = False
+        if state.current_segment is not None:
+            remaining_steps = len(state.current_segment.positions) - state.segment_index - 1
+            if remaining_steps > 0:
+                for op_length in self.operation_lengths:
+                    operation = self._extract_operation_from_segment(agent_id, op_length)
+                    if operation is not None and len(operation.positions) > 0:
+                        operations.append(operation)
+                        fm_ops_found = True
+        
+        # Priority 2: Simple operations toward goal (fallback)
+        # Only use if no FM operations available, since these go in straight lines
+        # and may hit obstacles
+        if not fm_ops_found:
+            for op_length in self.operation_lengths:
+                simple_op = self._generate_simple_operation_toward_goal(agent_id, op_length)
+                if simple_op is not None:
+                    operations.append(simple_op)
+        
+        # Priority 3: Wait operation (last resort)
         wait_positions = [state.position.clone()]
         wait_velocities = [torch.zeros(2, **self.tensor_args)]
-        wait_cost = self.dist_tables[agent_id].get(state.position)
+        wait_cost = self.dist_tables[agent_id].get(state.position) + 100.0  # Penalize waiting
         wait_op = Operation(
             positions=wait_positions,
             velocities=wait_velocities,
@@ -771,21 +903,6 @@ class PIBT:
             cost=wait_cost
         )
         operations.append(wait_op)
-        
-        # Operation 2: Multi-action operations from FM segment (if available)
-        # Only use if segment exists - don't generate new ones here (too expensive)
-        if state.current_segment is not None and state.segment_index < len(state.current_segment.positions):
-            for op_length in self.operation_lengths:
-                operation = self._extract_operation_from_segment(agent_id, op_length)
-                if operation is not None:
-                    operations.append(operation)
-        
-        # Operation 3: Simple operations toward goal (no FM - fast generation)
-        # Generate operations of different lengths toward goal
-        for op_length in self.operation_lengths:
-            simple_op = self._generate_simple_operation_toward_goal(agent_id, op_length)
-            if simple_op is not None:
-                operations.append(simple_op)
         
         # Sort by smart distance (EPIBT style) - lower is better
         # Tie-breaking: Forward > Rotation > Wait (handled by operation weight)
@@ -853,7 +970,12 @@ class PIBT:
         )
     
     def _extract_operation_from_segment(self, agent_id: int, op_length: int) -> Optional[Operation]:
-        """Extract a multi-action operation from the current FM segment."""
+        """
+        Extract a multi-action operation from the current FM segment.
+        
+        IMPORTANT: We start from segment_index + 1 because segment_index points to
+        the current position (where the agent IS), not where it should GO.
+        """
         state = self.robot_states[agent_id]
         
         if state.current_segment is None:
@@ -862,9 +984,13 @@ class PIBT:
         positions = []
         velocities = []
         
+        # Start from segment_index + 1: the NEXT position to move to
+        # segment_index points to current position, we want the next ones
+        start_idx = state.segment_index + 1
+        
         # Extract sequence of positions from segment
         for i in range(op_length):
-            seg_idx = state.segment_index + i
+            seg_idx = start_idx + i
             if seg_idx >= len(state.current_segment.positions):
                 break
             
@@ -877,7 +1003,7 @@ class PIBT:
             else:
                 velocities.append(torch.zeros(2, **self.tensor_args))
         
-        if len(positions) < 2:  # Need at least 2 positions for meaningful operation
+        if len(positions) < 1:  # Need at least 1 position for operation
             return None
         
         # Calculate cost as distance to goal from final position
@@ -941,29 +1067,56 @@ class PIBT:
         return True
     
     def _get_conflicting_agents(self, agent_id: int, operation: Operation) -> List[int]:
-        """Find agents that conflict with this operation sequence."""
+        """
+        Find agents that conflict with this operation's IMMEDIATE next position.
+        
+        EPIBT is time-synchronized: at each step, all agents move simultaneously.
+        We only check the FIRST position of the operation (next step) against:
+        1. Other agents' CURRENT positions (they might stay)
+        2. Other agents' NEXT positions (if already planned)
+        
+        We do NOT check future operation positions - those conflicts will be
+        resolved in future steps via priority inheritance.
+        """
+        if len(operation.positions) == 0:
+            return []
+        
         conflicting_agents = set()
         
-        for position in operation.positions:
-            # Check vertex conflicts (agents occupying same space)
-            occupying_agent = self._get_occupying_agent(position, agent_id)
-            if occupying_agent is not None:
-                conflicting_agents.add(occupying_agent)
+        # Only check the FIRST position - where agent will be NEXT step
+        next_position = operation.positions[0]
+        
+        for i, other_state in enumerate(self.robot_states):
+            if i == agent_id or other_state.is_at_goal:
+                continue
             
-            # Check edge conflicts (crossing paths)
-            for i, other_state in enumerate(self.robot_states):
-                if i == agent_id or other_state.is_at_goal:
+            # Check 1: Does our next position conflict with their CURRENT position?
+            # (They might stay in place)
+            dist_to_current = torch.norm(next_position - other_state.position).item()
+            if dist_to_current < self.collision_margin:
+                conflicting_agents.add(i)
+                continue
+            
+            # Check 2: Does our next position conflict with their NEXT position?
+            # (If they've already planned their move)
+            if other_state.next_position is not None:
+                dist_to_next = torch.norm(next_position - other_state.next_position).item()
+                if dist_to_next < self.collision_margin:
+                    conflicting_agents.add(i)
                     continue
+            
+            # Check 3: Edge conflict (swap detection)
+            # If we're moving to their position AND they're moving to ours
+            if other_state.next_position is not None:
+                state = self.robot_states[agent_id]
+                their_next = other_state.next_position
+                our_current = state.position
+                their_current = other_state.position
                 
-                # Check if this position conflicts with other agent's planned operation
-                if other_state.current_operation is not None:
-                    for other_pos in other_state.current_operation.positions:
-                        if torch.norm(position - other_pos).item() < self.collision_margin:
-                            conflicting_agents.add(i)
-                else:
-                    # Check with other agent's current position
-                    if torch.norm(position - other_state.position).item() < self.collision_margin:
-                        conflicting_agents.add(i)
+                # Swap: we go to their current, they go to our current
+                if (torch.norm(next_position - their_current).item() < self.collision_margin and
+                    torch.norm(their_next - our_current).item() < self.collision_margin):
+                    conflicting_agents.add(i)
         
         return list(conflicting_agents)
     

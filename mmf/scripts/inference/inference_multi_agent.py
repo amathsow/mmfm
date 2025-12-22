@@ -31,7 +31,7 @@ from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_l
 from mmf.utils.trajectory_utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
-from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT, FMPBS, PaPSPlanner, LaCAM, FMRMPPlanner
+from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PIBT, FMPBS, PaPSPlanner, LaCAM, HyFlowPlanner
 from mmf.planners.single_agent import FlowMatchingPlanner
 from mmf.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
 from mmf.common.conflicts import VertexConflict, PointConflict, EdgeConflict
@@ -222,8 +222,8 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         multi_agent_planner_class = PaPSPlanner
     elif test_config.multi_agent_planner_class == "LaCAM":
         multi_agent_planner_class = LaCAM
-    elif test_config.multi_agent_planner_class == "FMRMP":
-        multi_agent_planner_class = FMRMPPlanner
+    elif test_config.multi_agent_planner_class == "HyFlow":
+        multi_agent_planner_class = HyFlowPlanner
     else:
         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
     planner = multi_agent_planner_class(low_level_planner_l,
@@ -329,9 +329,9 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 10
+    test_config_single_tile.num_agents = 30
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "PaPS"  # "PIBT", "FMPBS", "PP", "CBS", "PaPS", "LaCAM", "FMRMP"
+    test_config_single_tile.multi_agent_planner_class = "HyFlow"  # "PIBT", "FMPBS", "PP", "CBS", "PaPS", "LaCAM", "HyFlow"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
     test_config_single_tile.stagger_start_time_dt = 0
     test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes.
@@ -345,9 +345,9 @@ if __name__ == '__main__':
     # ============================
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
-        #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
+        test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
-        test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         # test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
 
