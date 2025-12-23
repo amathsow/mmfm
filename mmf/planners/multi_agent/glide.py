@@ -1,31 +1,37 @@
 """
-Hydrodynamic Flow Matching (Neural SPH)
+GLIDE: Generative Learned Inertial Decoupled Execution
 
-A novel, physics-based approach that treats the multi-agent swarm as a 
-compressible fluid following the Flow Matching vector field.
+A solver-free multi-robot coordination framework built on Flow Matching.
 
-Key Innovation:
-- Reframes multi-robot planning as computational fluid dynamics (CFD)
-- FM model provides the Advection Field (goal-directed current)
-- Collision avoidance via Incompressibility Constraint (pressure gradient)
-- Naturally handles symmetric bottlenecks through pressure-induced vorticity
+=== The Three Pillars of GLIDE ===
 
-Mathematical Foundation (Simplified Navier-Stokes):
-    ẋᵢ = v_θ(t, xᵢ) - λ∇P(ρᵢ)
-    
-Where:
-- v_θ: Pre-trained FM model (goal advection)
-- ρᵢ: Local density via SPH kernel: ρᵢ = Σⱼ W(||xᵢ - xⱼ||, h)
-- P(ρ): Tait equation of state: P = k((ρ/ρ₀)^γ - 1)
-- ∇P: Pressure gradient pushing agents from high to low density
+1. RAILS (Stage 1 - Offline, per-robot)
+   - Single-agent Flow Matching generates obstacle-aware trajectory priors
+   - Each robot gets its own "rail" - a smooth, learned path to goal
+   - No inter-robot constraints at this stage (decoupled generation)
 
-Why This Works:
-- No Jitter: Density fields are smooth and differentiable
-- No Deadlock: Pressure spikes at bottlenecks create sideways forces (swirl)
-- Scalable: O(N) with GPU, purely matrix operations
-- Physics-Native: Agents spiral like water draining in a sink
+2. COMPOSITE VECTOR FIELD (Stage 2 - Online, joint)
+   - Rail advection: robots track their pre-computed rails
+   - Pairwise repulsion: finite-support soft collision avoidance
+   - Combined: v_i = v_adv(rail_i) + λ * f_rep(neighbors)
 
-Reference: Smoothed Particle Hydrodynamics (Monaghan, 1992)
+3. DYNAMIC MASS (Inertial priority)
+   - Closer to goal → heavier → harder to push aside
+   - Farther from goal → lighter → yields to others
+   - Physics: a = F/m (Newton's 2nd law for implicit priority)
+
+=== Dynamics ===
+    p_i^{t+1} = Π_S( p_i^t + dt * v_i^t )
+    v_i^t     = v_i^{adv}(p_i^t; rail_i) + λ_t * f_i^{rep}(p_{1:N}^t) / m_i
+
+Where Π_S is a hard separation projection (safety backstop).
+
+=== Why GLIDE? ===
+- Generative: Rails from learned Flow Matching model
+- Learned: Neural network captures environment-aware motion priors  
+- Inertial: Dynamic mass creates smooth, continuous priority
+- Decoupled: Stage 1 (rails) separate from Stage 2 (coordination)
+- Execution: Online reactive tracking with collision avoidance
 """
 
 import os
@@ -50,27 +56,29 @@ YELLOW = '\033[93m'
 RESET = '\033[0m'
 
 
-class HyFlowPlanner:
+class GLIDEPlanner:
     """
-    Hydrodynamic Flow Matching (Neural SPH)
+    GLIDE: Generative Learned Inertial Decoupled Execution
     
-    Treats the multi-agent swarm as a compressible fluid:
-    1. FM provides advection field (goal-directed flow)
-    2. SPH computes local density around each agent
-    3. Pressure gradient creates smooth repulsion from crowded areas
-    4. Result: agents naturally spiral around bottlenecks
+    Three-pillar architecture:
+    1. RAILS: FM-generated single-agent trajectory priors (decoupled)
+    2. COMPOSITE FIELD: Rail-tracking + pairwise repulsion (online)
+    3. DYNAMIC MASS: Goal-distance-based inertia for implicit priority
     
-    This is SMOOTH because density fields are differentiable.
-    This AVOIDS DEADLOCKS because pressure creates lateral forces.
+    Key properties:
+    - Solver-free: No A*, CBS, or combinatorial search
+    - Decoupled: Rail generation independent across robots
+    - Smooth: Continuous repulsion + mass-weighted yielding
+    - Safe: Hard separation projection as backstop
     """
 
     def __init__(self, low_level_planner_l: List[FlowMatchingPlanner],
                  start_state_pos_l: List[torch.Tensor], goal_state_pos_l: List[torch.Tensor],
                  start_time_l=None, reference_robot=None, reference_task=None, **kwargs):
         """
-        Initialize Hydrodynamic Flow Matching planner.
+        Initialize GLIDE planner.
         
-        Same interface as PrioritizedPlanning and CBS for compatibility.
+        Same interface as PrioritizedPlanning and CBS for drop-in compatibility.
         """
         # Set the low level planners
         self.low_level_planner_l = low_level_planner_l
@@ -120,7 +128,7 @@ class HyFlowPlanner:
         self.goal_tolerance = self.robot_radius                  # 0.05m - only stop when very close
         
         # ============================================================
-        # SPH CORE PARAMETERS (3 key params that control behavior)
+        # CORE PARAMETERS (3 key params that control behavior)
         # ============================================================
         # k: Repulsion strength (higher = stronger collision avoidance)
         self.pressure_k = float(kwargs.get("pressure_k", 30.0))
@@ -138,17 +146,13 @@ class HyFlowPlanner:
         # ============================================================
         # DERIVED PARAMETERS (computed from core params)
         # ============================================================
-        # SPH smoothing length: 2.5 × collision radius (personal bubble)
-        self.sph_h = self.collision_radius * 2.5
+        # Activation radius: 2.5 × collision radius (personal bubble)
+        self.activation_radius = self.collision_radius * 2.5
         
         # Pressure nonlinearity (2.5 = smooth falloff)
         self.pressure_gamma = 2.5
         
-        # Rest density (activation threshold)
-        self.rho_0 = 1.5
-        
-        # Rotation bias DISABLED - causes swirling vortex behavior
-        # The dynamic mass system handles deadlocks better
+        # Rotation bias DISABLED (kept for ablations; default 0.0)
         self.rotation_bias = 0.0
         
         # Max velocity: derived from typical distance / trajectory time
@@ -171,21 +175,21 @@ class HyFlowPlanner:
 
     def plan(self, runtime_limit: float = 900, **kwargs):
         """
-        Hydrodynamic Flow Matching planning.
+        GLIDE planning: Rails + Composite Field + Dynamic Mass.
         
         Algorithm:
         1. Compute FM rails once (smooth, obstacle-free trajectories)
         2. For each timestep:
            a. Compute advection velocity from FM rails (goal-directed)
-           b. Compute local density via SPH kernel
-           c. Compute pressure gradient (repulsion from crowds)
-           d. Update: v = v_fm - λ∇P
-           e. Apply velocity smoothing
+           b. Compute dynamic mass (closer to goal = heavier)
+           c. Compute pairwise repulsion (weighted by inverse mass)
+           d. Update: v = v_adv + λ * f_rep / m
+           e. Project positions to enforce minimum separation
 
         Returns:
             (paths_l, num_expansions, success_status, num_collisions): Standard 4-tuple
         """
-        print(f"{CYAN}=== Hydrodynamic Flow Matching (Dynamic Mass) ==={RESET}")
+        print(f"{CYAN}=== GLIDE: Generative Learned Inertial Decoupled Execution ==={RESET}")
         print(f"Agents: {self.num_agents}, Horizon: {self.horizon}, dt={self.dt:.3f}s")
         print(f"Core params: k={self.pressure_k}, λ={self.pressure_lambda}, mass_ratio={self.mass_ratio}")
 
@@ -215,12 +219,12 @@ class HyFlowPlanner:
         # Trajectory storage [num_agents, max_horizon, 4]
         trajectories = torch.zeros((self.num_agents, max_horizon, 4), **self.tensor_args)
         
-        print(f"{CYAN}Hydrodynamic Simulation{RESET}")
+        print(f"{CYAN}GLIDE Execution (Rail Tracking + Reactive Coordination){RESET}")
         print(f"  Base horizon: {self.horizon}, Max horizon: {max_horizon}")
 
         t_planning_start = time.time()
 
-        # === Main SPH Loop ===
+        # === Main Execution Loop ===
         actual_steps = 0
         for t in range(max_horizon):
             actual_steps = t + 1
@@ -303,10 +307,10 @@ class HyFlowPlanner:
 
         # Statistics
         total_time = time.time() - start_time
-        print(f"\n{CYAN}=== Dynamic Mass SPH Statistics ==={RESET}")
+        print(f"\n{CYAN}=== GLIDE Statistics ==={RESET}")
         print(f"Total time: {total_time:.2f}s")
         print(f"  FM queries: {self.fm_query_time:.2f}s ({100*self.fm_query_time/max(total_time,1e-6):.1f}%)")
-        print(f"  SPH simulation: {self.planning_time:.2f}s ({100*self.planning_time/max(total_time,1e-6):.1f}%)")
+        print(f"  Coordination: {self.planning_time:.2f}s ({100*self.planning_time/max(total_time,1e-6):.1f}%)")
 
         # Check collisions
         num_collisions = self._count_collisions(paths_l)
@@ -447,83 +451,8 @@ class HyFlowPlanner:
         
         return v_advection
 
-    def _sph_kernel(self, r: torch.Tensor, h: float) -> torch.Tensor:
-        """
-        Cubic spline SPH kernel (Monaghan 1992).
-        
-        W(r, h) = σ * { (1 - 1.5q² + 0.75q³)  if 0 ≤ q < 1
-                      { 0.25(2-q)³            if 1 ≤ q < 2
-                      { 0                      if q ≥ 2
-        
-        where q = r/h and σ is normalization constant.
-        """
-        q = r / h
-        sigma = 10.0 / (7.0 * np.pi * h * h)  # 2D normalization
-        
-        W = torch.zeros_like(r)
-        
-        # Region 1: 0 ≤ q < 1
-        mask1 = q < 1.0
-        W[mask1] = sigma * (1.0 - 1.5 * q[mask1]**2 + 0.75 * q[mask1]**3)
-        
-        # Region 2: 1 ≤ q < 2
-        mask2 = (q >= 1.0) & (q < 2.0)
-        W[mask2] = sigma * 0.25 * (2.0 - q[mask2])**3
-        
-        return W
-
-    def _sph_kernel_gradient(self, r_vec: torch.Tensor, r: torch.Tensor, h: float) -> torch.Tensor:
-        """
-        Gradient of cubic spline kernel.
-        
-        ∇W = (dW/dr) * (r_vec / r)
-        """
-        q = r / h
-        sigma = 10.0 / (7.0 * np.pi * h * h)  # 2D normalization
-        
-        # dW/dq
-        dW_dq = torch.zeros_like(r)
-        
-        # Region 1: 0 ≤ q < 1
-        mask1 = q < 1.0
-        dW_dq[mask1] = sigma * (-3.0 * q[mask1] + 2.25 * q[mask1]**2)
-        
-        # Region 2: 1 ≤ q < 2
-        mask2 = (q >= 1.0) & (q < 2.0)
-        dW_dq[mask2] = sigma * (-0.75 * (2.0 - q[mask2])**2)
-        
-        # dW/dr = dW/dq * dq/dr = dW/dq * (1/h)
-        dW_dr = dW_dq / h
-        
-        # ∇W = (dW/dr) * (r_vec / |r|)
-        # Handle r = 0 case
-        r_safe = r.clamp_min(1e-6)
-        grad_W = dW_dr.unsqueeze(-1) * (r_vec / r_safe.unsqueeze(-1))
-        
-        return grad_W
-
-    def _compute_sph_density(self, positions: torch.Tensor) -> torch.Tensor:
-        """
-        Compute local density at each agent using SPH kernel.
-        
-        ρᵢ = Σⱼ mⱼ W(||xᵢ - xⱼ||, h)
-        
-        Each agent has mass m = 1.
-        """
-        N = self.num_agents
-        
-        # Pairwise distances: [N, N]
-        diff = positions.unsqueeze(0) - positions.unsqueeze(1)  # [N, N, 2]
-        r = torch.norm(diff, dim=2)  # [N, N]
-        
-        # Kernel values: [N, N]
-        W = self._sph_kernel(r, self.sph_h)
-        
-        # Density: sum over all neighbors (including self)
-        # Each agent has mass m = 1
-        densities = W.sum(dim=1)  # [N]
-        
-        return densities
+    # NOTE: Earlier iterations experimented with density-based pressure (SPH-style).
+    # The current GLIDE uses simplified pairwise repulsion for speed/robustness.
 
     def _compute_dynamic_mass(self, positions: torch.Tensor, goals: torch.Tensor) -> torch.Tensor:
         """
@@ -549,7 +478,7 @@ class HyFlowPlanner:
     def _compute_pressure_gradient(self, positions: torch.Tensor, 
                                     goals: torch.Tensor) -> torch.Tensor:
         """
-        Mass-based pairwise repulsion with rotational bias.
+        Mass-based pairwise repulsion (with optional rotation bias for ablations).
         
         KEY INNOVATION: DYNAMIC MASS based on distance to goal.
         - Closer to goal = heavier = harder to push aside
@@ -572,7 +501,7 @@ class HyFlowPlanner:
         r_safe = r.clamp_min(1e-6)
         direction = diff / r_safe.unsqueeze(-1)  # [N, N, 2]
         
-        # Perpendicular direction (counterclockwise rotation)
+        # Perpendicular direction (counterclockwise rotation) - only used if rotation_bias > 0
         perp_direction = torch.stack([-direction[:, :, 1], direction[:, :, 0]], dim=-1)
         
         # Activation radius - start repelling early for smooth avoidance

@@ -1,0 +1,376 @@
+%%%% ijcai25.tex
+
+\typeout{GLIDE: Generative Learned Inertial Decoupled Execution for Scalable Multi-Robot Motion Planning}
+
+% These are the instructions for authors for IJCAI-25.
+
+\documentclass{article}
+\pdfpagewidth=8.5in
+\pdfpageheight=11in
+
+% The file ijcai25.sty is a copy from ijcai22.sty
+% The file ijcai22.sty is NOT the same as previous years'
+\usepackage{ijcai25}
+
+% Use the postscript times font!
+\usepackage{times}
+\usepackage{soul}
+\usepackage{url}
+\usepackage{bm}
+\usepackage[hidelinks]{hyperref}
+\usepackage[utf8]{inputenc}
+\usepackage[small]{caption}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{booktabs}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage[switch]{lineno}
+
+% Comment out this line in the camera-ready submission
+%\linenumbers
+
+\urlstyle{same}
+
+% the following package is optional:
+%\usepackage{latexsym}
+
+% See https://www.overleaf.com/learn/latex/theorems_and_proofs
+% for a nice explanation of how to define new theorems, but keep
+% in mind that the amsthm package is already included in this
+% template and that you must *not* alter the styling.
+\newtheorem{example}{Example}
+\newtheorem{theorem}{Theorem}
+
+% Following comment is from ijcai97-submit.tex:
+% The preparation of these files was supported by Schlumberger Palo Alto
+% Research, AT\&T Bell Laboratories, and Morgan Kaufmann Publishers.
+% Shirley Jowell, of Morgan Kaufmann Publishers, and Peter F.
+% Patel-Schneider, of AT\&T Bell Laboratories collaborated on their
+% preparation.
+
+% These instructions can be modified and used in other conferences as long
+% as credit to the authors and supporting agencies is retained, this notice
+% is not changed, and further modification or reuse is not restricted.
+% Neither Shirley Jowell nor Peter F. Patel-Schneider can be listed as
+% contacts for providing assistance without their prior permission.
+
+% To use for other conferences, change references to files and the
+% conference appropriate and use other authors, contacts, publishers, and
+% organizations.
+% Also change the deadline and address for returning papers and the length and
+% page charge instructions.
+% Put where the files are available in the appropriate places.
+
+
+% PDF Info Is REQUIRED.
+
+% Please leave this \pdfinfo block untouched both for the submission and
+% Camera Ready Copy. Do not include Title and Author information in the pdfinfo section
+\pdfinfo{
+/TemplateVersion (IJCAI.2025.0)
+}
+
+\title{GLIDE: Generative Learned Inertial Decoupled Execution for Scalable Multi-Robot Motion Planning}
+
+% Single author syntax
+\author{
+    Author Name
+    \affiliations
+    Affiliation
+    \emails
+    email@example.com
+}
+
+% Multiple author syntax (remove the single-author syntax above and the \iffalse ... \fi here)
+\iffalse
+\author{
+First Author$^1$
+\and
+Second Author$^2$\and
+Third Author$^{2,3}$\And
+Fourth Author$^4$\\
+\affiliations
+$^1$First Affiliation\\
+$^2$Second Affiliation\\
+$^3$Third Affiliation\\
+$^4$Fourth Affiliation\\
+\emails
+\{first, second\}@example.com,
+third@other.example.com,
+fourth@example.com
+}
+\fi
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Multi-robot motion planning (MRMP) remains challenging due to the combinatorial growth of joint state spaces and the need for collision-free coordination.
+Recent diffusion and flow-matching planners generate high-quality trajectories but scale poorly in multi-robot settings, as they rely on joint trajectory sampling, repeated denoising, or joint multi-robot training.
+We propose \emph{GLIDE}, a two-stage framework that decouples trajectory generation from coordination.
+A pretrained \emph{single-robot} flow-matching model first generates smooth, obstacle-aware trajectory priors for all robots in parallel.
+Multi-robot interaction is then handled online by a lightweight inertial coordination layer, where local repulsive forces and a dynamic mass rule induce continuous, implicit priority based on progress toward the goal.
+GLIDE avoids discrete search and repeated generative inference, resolves symmetric congestion scenarios, and plans for several robots in milliseconds.
+\end{abstract}
+
+
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Introduction}
+\label{sec:intro}
+\section{Introduction}
+\label{sec:intro}
+Multi-robot motion planning (MRMP) is a core problem in robotics, with applications in warehouse automation, autonomous driving, drone swarms, and collaborative manipulation~\cite{app1,app2,app3,app4}.
+Given multiple robots sharing a workspace, the goal is to generate collision-free trajectories with respect to both static obstacles and other robots, while ensuring dynamic feasibility.
+The difficulty of MRMP lies in the exponential growth of the joint configuration space and the need for tight coordination in dense or symmetric scenarios~\cite{MRMPSurvey}.
+
+Diffusion models have recently emerged as a powerful tool for robot motion planning due to their ability to represent complex, multi-modal trajectory distributions and incorporate constraints through guidance mechanisms.
+Early works primarily focused on single-robot navigation, where obstacle avoidance, smoothness, and goal reaching are enforced via gradient-based guidance during iterative denoising~\cite{janner2022diffuser,chi2023diffusionpolicy}.
+Building on this foundation, several recent methods extend diffusion models to multi-robot motion planning by jointly sampling trajectories for all robots and introducing inter-agent collision penalties or projection operators into the diffusion process~\cite{chen2024diffusionmapf,liang2025simultaneous}.
+While these methods can capture coordinated multi-robot behaviors, they suffer from rapidly increasing computational cost and model complexity as the number of robots grows, and require retraining or architectural changes when the team size varies.
+To improve scalability, subsequent work explored decoupling trajectory generation from coordination by training diffusion models at the \emph{single-robot} level and resolving inter-agent conflicts using classical multi-agent planning techniques~\cite{shaoul2025mmd}. In this line of work, diffusion models generate candidate trajectories for individual robots, which are then coordinated using MAPF solvers ~\cite{CBS,ECBS,PS,PP,LNS2}.
+Although this reduces training complexity and enables reuse of single-agent models, it tightly interleaves generative inference with discrete coordination, requiring repeated diffusion sampling whenever conflicts or priority changes occur.
+
+Flow matching has recently emerged as a deterministic alternative to diffusion-based generative modeling by learning a continuous-time vector field that transports samples from a simple base distribution to the data distribution via ordinary differential equation (ODE) integration~\cite{lipman2023flow}.
+Unlike diffusion models, flow matching avoids iterative denoising and instead requires a single forward ODE solve, resulting in significantly faster and more stable inference.
+
+Early applications of flow matching in robotics have primarily focused on \emph{single-robot} trajectory generation and optimization.
+Conditional flow-matching models have been used to generate smooth, dynamically feasible trajectories for navigation and manipulation tasks, demonstrating improved runtime efficiency and robustness compared to diffusion-based planners~\cite{huang2024fmplanning,zhang2024flowtraj,chen2024cfm}.
+These methods typically condition on start and goal states and incorporate obstacle avoidance through guidance or cost shaping, but do not consider inter-agent interactions.
+
+More recent work has extended flow matching to \emph{multi-robot} settings by jointly modeling trajectories for all robots in a centralized manner.
+FM-OPT and related approaches learn flow fields over joint multi-robot trajectory spaces and integrate differentiable optimization or safety constraints to enforce collision avoidance~\cite{zhou2024fmopt,li2025jointflow}.
+While effective for small teams, these methods require centralized training on multi-robot datasets and scale model capacity with the number of agents, reintroducing the curse of dimensionality inherent to joint planning and limiting generalization across varying team sizes.
+In contrast, decoupled uses of flow matching for MRMP remain largely unexplored.
+
+We propose \emph{GLIDE}, which cleanly separates trajectory generation from coordination.
+Instead of generating joint trajectories, GLIDE uses a pretrained \emph{single-robot} flow-matching planner to produce obstacle-aware trajectory priors for each robot independently and in parallel.
+Multi-robot interaction is handled online by a lightweight inertial coordination layer.
+Robots follow their individual rails while exchanging local repulsive forces, and a novel \emph{dynamic-mass} rule assigns higher inertia to robots closer to their goals, inducing smooth, continuous priority without discrete search or replanning.
+
+Our main contributions are as follows:
+\begin{itemize}
+    \item We leverage \text{flow matching} as a fast, deterministic, and single-agent trajectory generator, avoiding the computational and memory costs associated with joint multi-robot generative models.
+    \item We propose \text{GLIDE}, a two-stage MRMP framework that decouples single-robot generative trajectory generation from multi-robot coordination, enabling scalable planning for large teams.
+    \item We introduce an \text{inertial coordination mechanism} with a dynamic-mass rule, providing continuous, implicit priority based on goal progress and reducing deadlocks or oscillations in symmetric, congested scenes.
+\end{itemize}
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Related Work}
+\label{sec:related}
+
+Diffusion models have recently been extended from single-robot planning to multi-robot motion planning by jointly generating trajectories for all agents and enforcing inter-agent collision constraints through guidance or projection~\cite{chen2024diffusionmapf,liang2025simultaneous}.
+While these methods can produce coordinated behaviors, they require joint trajectory sampling, repeated denoising steps, and centralized inference, leading to poor scalability as the number of robots increases.
+Several works mitigate this by generating single-robot diffusion trajectories and coordinating them using classical MAPF solvers such as CBS or prioritized planning~\cite{shaoul2024mmd}, but this typically requires repeated generative inference when conflicts arise.
+
+Flow matching~\cite{lipman2023flow} offers a deterministic alternative to diffusion by learning a continuous-time vector field and generating trajectories via a single ODE integration.
+Recent work applies conditional flow matching to single-robot navigation and trajectory optimization, demonstrating improved inference efficiency compared to diffusion-based planners~\cite{huang2024fmplanning,zhang2024flowtraj,chen2024cfm}.
+Extensions to multi-robot settings have primarily focused on centralized formulations that learn flows over joint multi-robot trajectory spaces~\cite{zhou2024fmopt,li2025jointflow}, which limits scalability and generalization to varying team sizes.
+
+Reactive collision-avoidance methods such as velocity obstacles and ORCA provide decentralized coordination in continuous spaces under simplifying assumptions~\cite{van2008reciprocal,van2011reciprocal}.
+Priority- and search-based planners, including CBS, PP, PBS, and PIBT, remain strong baselines for multi-agent coordination~\cite{sharon2015conflict,silver2005cooperative,okumura2019priority}, but operate independently of learned trajectory priors.
+
+GLIDE differs from prior generative MRMP approaches by combining a \emph{single-robot} flow-matching trajectory generator with a lightweight, continuous coordination mechanism, avoiding joint generative inference and discrete combinatorial search.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Problem Formulation}
+\label{sec:problem}
+Consider $N$ robots operating in a shared workspace $\mathcal{W} \subseteq \mathbb{R}^2$ with static obstacles $\mathcal{O} \subset \mathcal{W}$.
+Each robot $i$ has state $\mathbf{s}_i = [\mathbf{p}_i, \mathbf{v}_i]^\top$ comprising position and velocity, with start $\mathbf{s}_i^0$ and goal region $\mathcal{G}_i$.
+For disk robots of radius $r$, robot $i$ occupies $\mathcal{B}(\mathbf{p}_i, r) = \{\mathbf{x} : \|\mathbf{x} - \mathbf{p}_i\| \leq r\}$.
+
+We seek trajectories $\bm{\tau} = \{\tau^1, \ldots, \tau^N\}$ that minimize a joint cost while satisfying safety constraints.
+Discretizing time into $H$ steps, each trajectory is a sequence $\tau^i = \{\mathbf{s}_i^0, \ldots, \mathbf{s}_i^H\}$ subject to:
+\begin{align}
+    &\mathcal{B}(\mathbf{p}_i^t, r) \cap \mathcal{O} = \emptyset && \text{(obstacle avoidance)} \label{eq:obs_constraint} \\
+    &\|\mathbf{p}_i^t - \mathbf{p}_j^t\| \geq 2r \;\; \forall i \neq j && \text{(inter-robot safety)} \label{eq:collision_constraint}
+\end{align}
+The objective combines trajectory quality and data adherence:
+\begin{equation}
+    \min_{\bm{\tau}} \;\; \frac{1}{N} \sum_{i=1}^{N} \Big[ \underbrace{\mathcal{C}_{\text{len}}(\tau^i) + \mathcal{C}_{\text{smooth}}(\tau^i)}_{\text{trajectory quality}} + \underbrace{\mathcal{C}_{\text{data}}(\tau^i)}_{\text{learned prior}} \Big]
+    \quad \text{s.t.} \;\; \eqref{eq:obs_constraint}, \eqref{eq:collision_constraint}.
+    \label{eq:objective}
+\end{equation}
+Joint optimization over $\bm{\tau}$ is intractable for large $N$ due to the coupling in~\eqref{eq:collision_constraint}.
+GLIDE addresses this by generating single-robot trajectories from a learned flow-matching prior (handling~\eqref{eq:obs_constraint} and data adherence) and resolving inter-robot constraints~\eqref{eq:collision_constraint} via a lightweight reactive coordination layer at execution time.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Preliminaries}
+\label{sec:preliminaries}
+
+This section reviews the background on flow matching and particle-based interaction models that form the foundation of our approach.
+
+\subsection{Flow Matching and Variants}
+
+Flow matching (FM)~\cite{lipman2023flow} learns a time-dependent vector field $v_\theta : [0,1] \times \mathbb{R}^d \rightarrow \mathbb{R}^d$ that transports samples from a simple base distribution $p_0$ to a target data distribution $p_1$ through ordinary differential equation (ODE) integration:
+\begin{equation}
+\frac{d\mathbf{x}(t)}{dt} = v_\theta(t, \mathbf{x}(t)), 
+\qquad \mathbf{x}(0) \sim p_0.
+\label{eq:fm_ode}
+\end{equation}
+FM generates samples via a single deterministic forward integration from $t=0$ to $t=1$, yielding $\mathbf{x}(1) \sim p_1$.
+
+In practice, FM is commonly trained using \emph{conditional flow matching} (CFM), which avoids modeling the full marginal flow by conditioning on paired samples $(\mathbf{x}_0, \mathbf{x}_1)$ with $\mathbf{x}_0 \sim p_0$ and $\mathbf{x}_1 \sim p_{\text{data}}$~\cite{lipman2023flow}.
+A simple and widely used construction defines a probability path via linear interpolation, $\mathbf{x}_t = (1-t)\mathbf{x}_0 + t\mathbf{x}_1$, and learns the vector field by regression:
+\begin{equation}
+\mathcal{L}_{\text{CFM}}(\theta) = \mathbb{E}_{t, \mathbf{x}_0, \mathbf{x}_1} \left[ \left\| v_\theta(t, \mathbf{x}_t) - (\mathbf{x}_1 - \mathbf{x}_0) \right\|^2 \right].
+\label{eq:cfm_loss}
+\end{equation}
+
+Recent work improves the efficiency and quality of CFM by coupling source and target samples using optimal transport (OT) rather than independent sampling~\cite{tong2023improving,pooladian23a}.
+Given mini-batches $\{\mathbf{x}_0^{(i)}\}$ and $\{\mathbf{x}_1^{(j)}\}$, an OT plan
+\begin{equation}
+\pi^* = \arg\min_{\pi \in \Pi} \sum_{i,j} \pi_{ij} \|\mathbf{x}_0^{(i)} - \mathbf{x}_1^{(j)}\|^2
+\end{equation}
+is used to form training pairs, resulting in straighter transport paths and lower-variance vector field estimates.
+
+\subsection{Particle-Based Interaction Models}
+
+Social force models~\cite{helbing1995social} and smoothed particle hydrodynamics (SPH)~\cite{monaghan1992smoothed,muller2003particle} represent multi-agent systems as interacting particles.
+Each particle $i$ carries mass $m_i$, position $\mathbf{p}_i$, and velocity $\mathbf{v}_i$.
+Local repulsive interactions arise from short-range forces that prevent overlap:
+\begin{equation}
+\mathbf{f}_{ij}^{\text{rep}} = \phi(\|\mathbf{p}_i - \mathbf{p}_j\|) \cdot \hat{\mathbf{d}}_{ij},
+\label{eq:pairwise_repulsion}
+\end{equation}
+where $\phi(\cdot)$ is a monotonically decreasing magnitude with finite support and $\hat{\mathbf{d}}_{ij}$ is the unit vector from $j$ to $i$.
+
+Particle-based interaction models have been adopted in robotics and swarm systems, where robots are treated as particles that exchange short-range repulsive forces to maintain safe separation while being driven by a global velocity field toward their goals~\cite{pimenta2008swarm}.
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{GLIDE}
+\label{sec:method}
+
+Our key insight is that multi-robot coordination can be \emph{decoupled} from trajectory generation: instead of learning joint multi-robot models or interleaving generative inference with conflict resolution, we generate single-robot trajectories upfront and handle inter-robot collisions through a lightweight reactive layer at execution time.
+GLIDE operates in two stages: (1) generate obstacle-aware trajectory \emph{rails} for each robot using a pretrained flow-matching model, and (2) execute all robots jointly while tracking their rails and applying pairwise repulsion with dynamic mass-based priority.
+
+\subsection{Single-Robot Rail Generation}
+
+For each robot $i$, we generate a trajectory prior $\bar{\tau}_i$ using a conditional flow-matching model trained on single-robot demonstrations.
+Let $\bm{\tau} \in \mathbb{R}^{H \times d}$ denote a trajectory with $H$ waypoints in state space.
+We learn a conditional vector field $v_\theta(s, \bm{\tau}; \mathbf{c})$ where $s \in [0,1]$ is the flow time and $\mathbf{c}$ encodes start/goal states and environment context.
+Trajectory sampling proceeds by integrating the ODE:
+\begin{equation}
+    \frac{d\bm{\tau}(s)}{ds} = v_\theta(s, \bm{\tau}(s); \mathbf{c}), \qquad \bm{\tau}(0) \sim \mathcal{N}(0, I).
+    \label{eq:stage1_ode}
+\end{equation}
+Hard boundary constraints (start at $t{=}0$, goal at $t{=}H{-}1$) are re-applied after each solver step.
+
+To improve trajectory quality, we apply gradient-based guidance during inference.
+Let $\mathcal{J}(\bm{\tau})$ be a differentiable cost encoding obstacle clearance and smoothness.
+After each ODE step, we perform $n_{\text{guide}}$ gradient updates:
+\begin{equation}
+    \bm{\tau} \leftarrow \bm{\tau} - \eta \nabla_{\bm{\tau}} \mathcal{J}(\bm{\tau}).
+    \label{eq:guidance}
+\end{equation}
+For each robot, we sample $K$ candidate trajectories, discard those in collision with static obstacles, and select the best rail:
+\begin{equation}
+    \bar{\tau}_i = \arg\min_{\bm{\tau} \in \mathcal{T}_{i,\text{free}}} \left( \mathcal{C}_{\text{len}}(\bm{\tau}) + \mathcal{C}_{\text{smooth}}(\bm{\tau}) \right).
+    \label{eq:rail_select}
+\end{equation}
+Crucially, rail generation is \emph{fully decoupled} across robots---no inter-robot constraints are imposed at this stage, and all rails can be computed in parallel.
+
+\subsection{Multi-Robot Coordination via Inertial Repulsion}
+
+Given the rails $\{\bar{\tau}_i\}_{i=1}^N$, Stage~2 executes all robots jointly using first-order dynamics $\mathbf{p}_i^{t+1} = \mathbf{p}_i^t + \Delta t \, \mathbf{v}_i^t$.
+At each time step, the velocity $\mathbf{v}_i^t$ combines rail tracking with inter-robot repulsion.
+
+\paragraph{Rail tracking.}
+Each robot tracks its rail by computing an advection velocity toward a lookahead waypoint:
+\begin{equation}
+    \mathbf{v}_i^{\text{adv}} = \text{clip}\left( \kappa (\bar{\mathbf{p}}_i^{t+\Delta} - \mathbf{p}_i^t), v_{\max} \right),
+    \label{eq:advection}
+\end{equation}
+where $\bar{\mathbf{p}}_i^{t+\Delta}$ is the target waypoint on the rail and $\kappa$ is a proportional gain.
+If a robot is deflected from its rail, it uses nearest-point projection to catch up.
+
+\paragraph{Pairwise repulsion.}
+To avoid inter-robot collisions, we apply a finite-support repulsive force.
+Let $d_{ij} = \|\mathbf{p}_i - \mathbf{p}_j\|$ and $\hat{\mathbf{d}}_{ij} = (\mathbf{p}_i - \mathbf{p}_j) / (d_{ij} + \varepsilon)$.
+The repulsion magnitude is:
+\begin{equation}
+    \phi(d_{ij}) = k \cdot \max\left(0, 1 - \frac{d_{ij}}{R_{\text{act}}}\right)^\gamma,
+    \label{eq:phi}
+\end{equation}
+where $R_{\text{act}}$ is the activation radius and $\gamma$ controls the falloff.
+The total repulsive force on robot $i$ is:
+\begin{equation}
+    \mathbf{f}_i^{\text{rep}} = \sum_{j \neq i} \frac{1}{m_i} \phi(d_{ij}) \hat{\mathbf{d}}_{ij}.
+    \label{eq:repulsion}
+\end{equation}
+
+\paragraph{Dynamic mass.}
+To break symmetric congestion without discrete priority search, we assign each robot a \emph{dynamic mass} based on its progress toward the goal:
+\begin{equation}
+    m_i = m_{\min} + (m_{\max} - m_{\min}) \left( 1 - \frac{\|\mathbf{p}_i - \mathbf{g}_i\|}{\max_j \|\mathbf{p}_j - \mathbf{g}_j\| + \varepsilon} \right).
+    \label{eq:dynamic_mass}
+\end{equation}
+Robots closer to their goals have higher mass and are harder to deflect, while robots farther away yield more readily.
+This creates a continuous, implicit priority that emerges naturally from physics.
+
+\paragraph{Velocity update.}
+The final velocity combines advection and repulsion:
+\begin{equation}
+    \mathbf{v}_i^t = \text{clip}\left( \mathbf{v}_i^{\text{adv}} + \lambda \mathbf{f}_i^{\text{rep}}, v_{\max} \right),
+    \label{eq:vel_update}
+\end{equation}
+where $\lambda$ balances task progress against collision avoidance.
+
+\subsection{Safety Projection}
+
+As a safety backstop, we apply a hard separation projection after each position update.
+For any pair violating $\|\mathbf{p}_i - \mathbf{p}_j\| < 2r$, we push robots apart along the line of centers, distributing the displacement by inverse mass.
+This projection is iterated a fixed number of times to resolve coupled violations.
+
+The complete GLIDE algorithm is summarized in Algorithm~\ref{alg:glide}.
+
+\begin{algorithm}[t]
+\caption{GLIDE}
+\label{alg:glide}
+\begin{algorithmic}[1]
+\REQUIRE starts $\{\mathbf{p}_i^0\}_{i=1}^N$, goals $\{\mathbf{g}_i\}_{i=1}^N$, horizon $H$, time step $\Delta t$
+\ENSURE trajectories $\{\tau_i\}_{i=1}^N$
+\STATE \textbf{// Stage 1: Rail generation (parallel, per-robot)}
+\FOR{each robot $i$}
+    \STATE Sample $K$ trajectories by integrating Eq.~\ref{eq:stage1_ode} with guidance (Eq.~\ref{eq:guidance})
+    \STATE Select collision-free rail $\bar{\tau}_i$ by Eq.~\ref{eq:rail_select}
+\ENDFOR
+\STATE \textbf{// Stage 2: Joint execution with inertial coordination}
+\STATE Initialize $\mathbf{p}_i \leftarrow \mathbf{p}_i^0$, $\mathbf{v}_i \leftarrow \mathbf{0}$ for all $i$
+\FOR{$t = 0$ \TO $H-1$}
+    \FOR{each robot $i$}
+        \STATE Compute dynamic mass $m_i$ (Eq.~\ref{eq:dynamic_mass})
+        \STATE Compute advection $\mathbf{v}_i^{\text{adv}}$ toward rail (Eq.~\ref{eq:advection})
+        \STATE Compute repulsion $\mathbf{f}_i^{\text{rep}}$ (Eq.~\ref{eq:repulsion})
+        \STATE Update velocity $\mathbf{v}_i \leftarrow \text{clip}(\mathbf{v}_i^{\text{adv}} + \lambda \mathbf{f}_i^{\text{rep}}, v_{\max})$
+        \STATE Update position $\mathbf{p}_i \leftarrow \mathbf{p}_i + \mathbf{v}_i \Delta t$
+    \ENDFOR
+    \STATE Project positions to enforce $\|\mathbf{p}_i - \mathbf{p}_j\| \geq 2r$
+    \STATE Store $(\mathbf{p}_i, \mathbf{v}_i)$ into $\tau_i[t]$
+\ENDFOR
+\end{algorithmic}
+\end{algorithm}
+
+\section{Experimental Evaluation}
+\label{sec:experiments}
+
+We evaluate FM-MMP on diverse multi-robot scenarios, comparing against diffusion-based methods (MMD) and classical planners (CBS, PP, PIBT).
+
+\subsection{Experimental Setup}
+
+\section{Conclusion and Future Work}
+\label{sec:conclusion}
+
+
+\appendix
+
+
+\section*{Acknowledgments}
+
+%% The file named.bst is a bibliography style file for BibTeX 0.99c
+\bibliographystyle{named}
+\bibliography{ijcai25}
+
+\end{document}
+

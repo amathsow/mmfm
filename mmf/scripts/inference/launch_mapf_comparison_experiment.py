@@ -4,19 +4,20 @@ MAPF comparison experiment (MMFM):
 Compare multiple multi-agent planners using Flow Matching (MMF) against MMD baselines.
 
 MMF (single-agent: FlowMatching):
-- PP
-- PIBT
-- FMPBS
-- PaPS
+- GLIDE   [NEW] Generative Learned Inertial Decoupled Execution
+- PP      Prioritized Planning with FM
+- PaPS    Priority and Path Search with FM
+- FMPBS   Flow Matching Priority-Based Search
 
 MMD baselines (single-agent: MPD):
-- PP
-- CBS
+- PP      Prioritized Planning with Diffusion
+- ECBS    Enhanced Conflict-Based Search with Diffusion
 
 Run from MMFM root:
   python mmf/scripts/inference/launch_mapf_comparison_experiment.py
   python mmf/scripts/inference/launch_mapf_comparison_experiment.py --test
   python mmf/scripts/inference/launch_mapf_comparison_experiment.py --parallel 4  # Run 4 environments in parallel
+  python mmf/scripts/inference/launch_mapf_comparison_experiment.py --parallel 2 --gpus 0,1  # Use 2 GPUs
 """
 # Standard imports (keep this script lightweight: it just launches experiments and aggregates CSVs).
 import os
@@ -135,52 +136,60 @@ def run_single_environment_experiment(env_config):
         pass
     
     # -----------------------
-    # MMD baseline: MPD + (PP, CBS)
+    # MMD baseline: MPD + (PP, ECBS)
     # -----------------------
-    try:
-        from mmd.common.experiments import MultiAgentPlanningExperimentConfig
-        experiment_config = MultiAgentPlanningExperimentConfig()
-        experiment_config.num_agents_l = num_agents_test
-        experiment_config.instance_name = instance_name
-        experiment_config.stagger_start_time_dt = stagger_start_time_dt
-        experiment_config.multi_agent_planner_class_l = mmd_multi_agent_planners
-        experiment_config.single_agent_planner_class = "MPD"
-        experiment_config.runtime_limit = runtime_limit
-        experiment_config.num_trials_per_combination = num_trials_per_combination
-        experiment_config.render_animation = render_animation
+    if mmd_multi_agent_planners:
+        try:
+            from mmd.common.experiments import MultiAgentPlanningExperimentConfig
+            experiment_config = MultiAgentPlanningExperimentConfig()
+            experiment_config.num_agents_l = num_agents_test
+            experiment_config.instance_name = instance_name
+            experiment_config.stagger_start_time_dt = stagger_start_time_dt
+            experiment_config.multi_agent_planner_class_l = mmd_multi_agent_planners
+            experiment_config.single_agent_planner_class = "MPD"
+            experiment_config.runtime_limit = runtime_limit
+            experiment_config.num_trials_per_combination = num_trials_per_combination
+            experiment_config.render_animation = render_animation
 
-        print(f"[GPU {gpu_id}] [MMD] {instance_name}: Running MPD with {mmd_multi_agent_planners}")
-        run_mmd_experiment(experiment_config)
-        results['mmd_ok'] = True
-        print(f"[GPU {gpu_id}] ✓ {instance_name} MMD complete")
-    except Exception as e:
-        results['errors'].append(f"MMD: {e}")
-        print(f"[GPU {gpu_id}] ✗ {instance_name} MMD failed: {e}")
+            print(f"[GPU {gpu_id}] [MMD] {instance_name}: Running MPD with {mmd_multi_agent_planners}")
+            run_mmd_experiment(experiment_config)
+            results['mmd_ok'] = True
+            print(f"[GPU {gpu_id}] ✓ {instance_name} MMD complete")
+        except Exception as e:
+            results['errors'].append(f"MMD: {e}")
+            print(f"[GPU {gpu_id}] ✗ {instance_name} MMD failed: {e}")
+    else:
+        results['mmd_ok'] = True  # Skipped, not failed
+        print(f"[GPU {gpu_id}] [MMD] {instance_name}: Skipped (no MMD planners specified)")
 
     # -----------------------
-    # MMF: FlowMatching + (PP, PIBT, FMPBS, PaPS)
+    # MMF: FlowMatching + (GLIDE, PP, PaPS, FMPBS)
     # -----------------------
-    try:
-        from mmf.scripts.inference.launch_multi_agent_experiment import run_multi_agent_experiment
-        from mmd.common.experiments import MultiAgentPlanningExperimentConfig
-        
-        experiment_config = MultiAgentPlanningExperimentConfig()
-        experiment_config.num_agents_l = num_agents_test
-        experiment_config.instance_name = instance_name
-        experiment_config.stagger_start_time_dt = stagger_start_time_dt
-        experiment_config.multi_agent_planner_class_l = mmf_multi_agent_planners
-        experiment_config.single_agent_planner_class = "FlowMatching"
-        experiment_config.runtime_limit = runtime_limit
-        experiment_config.num_trials_per_combination = num_trials_per_combination
-        experiment_config.render_animation = render_animation
+    if mmf_multi_agent_planners:
+        try:
+            from mmf.scripts.inference.launch_multi_agent_experiment import run_multi_agent_experiment
+            from mmd.common.experiments import MultiAgentPlanningExperimentConfig
+            
+            experiment_config = MultiAgentPlanningExperimentConfig()
+            experiment_config.num_agents_l = num_agents_test
+            experiment_config.instance_name = instance_name
+            experiment_config.stagger_start_time_dt = stagger_start_time_dt
+            experiment_config.multi_agent_planner_class_l = mmf_multi_agent_planners
+            experiment_config.single_agent_planner_class = "FlowMatching"
+            experiment_config.runtime_limit = runtime_limit
+            experiment_config.num_trials_per_combination = num_trials_per_combination
+            experiment_config.render_animation = render_animation
 
-        print(f"[GPU {gpu_id}] [MMF] {instance_name}: Running FlowMatching with {mmf_multi_agent_planners}")
-        run_multi_agent_experiment(experiment_config)
-        results['mmf_ok'] = True
-        print(f"[GPU {gpu_id}] ✓ {instance_name} MMF complete")
-    except Exception as e:
-        results['errors'].append(f"MMF: {e}")
-        print(f"[GPU {gpu_id}] ✗ {instance_name} MMF failed: {e}")
+            print(f"[GPU {gpu_id}] [MMF] {instance_name}: Running FlowMatching with {mmf_multi_agent_planners}")
+            run_multi_agent_experiment(experiment_config)
+            results['mmf_ok'] = True
+            print(f"[GPU {gpu_id}] ✓ {instance_name} MMF complete")
+        except Exception as e:
+            results['errors'].append(f"MMF: {e}")
+            print(f"[GPU {gpu_id}] ✗ {instance_name} MMF failed: {e}")
+    else:
+        results['mmf_ok'] = True  # Skipped, not failed
+        print(f"[GPU {gpu_id}] [MMF] {instance_name}: Skipped (no MMF planners specified)")
     
     return results
 
@@ -188,11 +197,21 @@ def run_single_environment_experiment(env_config):
 if __name__ == "__main__":
     # Check if running in test mode
     import argparse
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description='MAPF Comparison: MMF (Flow Matching) vs MMD (Diffusion)')
     parser.add_argument('--test', action='store_true', help='Run quick test with minimal settings')
     parser.add_argument('--hours_back', type=int, default=24, help='How far back to search for aggregated CSV results')
     parser.add_argument('--parallel', type=int, default=1, help='Number of environments to run in parallel (default: 1 = sequential)')
-    parser.add_argument('--gpus', type=str, default='0', help='Comma-separated GPU IDs to use (e.g., "0,1,2,3")')
+    parser.add_argument('--gpus', type=str, default='0', help='Comma-separated GPU IDs to use (e.g., "0,1")')
+    parser.add_argument('--mmf-planners', type=str, default=None, 
+                        help='Comma-separated MMF planners (default: GLIDE,PP,PaPS,FMPBS)')
+    parser.add_argument('--mmd-planners', type=str, default=None,
+                        help='Comma-separated MMD planners (default: PP,ECBS)')
+    parser.add_argument('--agents', type=str, default=None,
+                        help='Comma-separated agent counts (e.g., "5,10,20,30")')
+    parser.add_argument('--envs', type=str, default=None,
+                        help='Comma-separated environment names (e.g., "EnvEmpty2DRobotPlanarDiskRandom")')
+    parser.add_argument('--mmf-only', action='store_true', help='Run only MMF planners (skip MMD)')
+    parser.add_argument('--mmd-only', action='store_true', help='Run only MMD planners (skip MMF)')
     args = parser.parse_args()
     
     # Parse GPU IDs
@@ -203,16 +222,24 @@ if __name__ == "__main__":
     
     if args.test:
         # Test mode: minimal settings for quick verification
-        runtime_limit = 300  # 30 seconds
+        runtime_limit = 300  # 5 minutes
         num_trials_per_combination = 1  # Just 1 trial
-        render_animation = False
+        render_animation = True  # Render to verify visually
         experiment_instance_names = ["EnvEmpty2DRobotPlanarDiskRandom"]  # Just one environment
-        # minimal settings
-        num_agents_test = [3]  # Just 3 agents
-        print("Running in TEST MODE - minimal settings for quick verification")
+        num_agents_test = [10]  # 10 agents for meaningful test
+        # Test with subset of planners
+        mmf_multi_agent_planners = ["GLIDE", "PP"]  # Test GLIDE vs PP
+        mmd_multi_agent_planners = ["PP"]  # Quick MMD baseline
+        print("=" * 60)
+        print("🧪 TEST MODE - Quick verification")
+        print(f"   Environments: {experiment_instance_names}")
+        print(f"   Agents: {num_agents_test}")
+        print(f"   MMF planners: {mmf_multi_agent_planners}")
+        print(f"   MMD planners: {mmd_multi_agent_planners}")
+        print("=" * 60)
     else:
         # Full experiment settings
-        runtime_limit = 60 * 50  # 10 minutes
+        runtime_limit = 60 * 10  # 10 minutes per trial
         num_trials_per_combination = 5 
         render_animation = False
         experiment_instance_names = [
@@ -222,16 +249,44 @@ if __name__ == "__main__":
             "EnvDropRegion2DRobotPlanarDiskRandom",
         ]
         num_agents_test = [5, 10, 15, 20, 25, 30, 40]
+        
+        # Full planner suites
+        # MMF: Flow Matching based planners
+        mmf_multi_agent_planners = ["GLIDE", "PP", "PaPS", "FMPBS"]
+        # MMD: Diffusion (MPD) based planners  
+        mmd_multi_agent_planners = ["PP", "ECBS"]
+        
+        print("=" * 60)
+        print("🚀 FULL EXPERIMENT MODE")
+        print("=" * 60)
     
-    # Planner suites
-    mmf_multi_agent_planners = ["PP", "PIBT", "FMPBS", "PaPS"]
-    mmd_multi_agent_planners = ["PP", "CBS"]
+    # Override with command line arguments if provided
+    if args.mmf_planners:
+        mmf_multi_agent_planners = [p.strip() for p in args.mmf_planners.split(',')]
+    if args.mmd_planners:
+        mmd_multi_agent_planners = [p.strip() for p in args.mmd_planners.split(',')]
+    if args.agents:
+        num_agents_test = [int(a.strip()) for a in args.agents.split(',')]
+    if args.envs:
+        experiment_instance_names = [e.strip() for e in args.envs.split(',')]
+    
+    # Handle --mmf-only and --mmd-only flags
+    if args.mmf_only:
+        mmd_multi_agent_planners = []
+    if args.mmd_only:
+        mmf_multi_agent_planners = []
 
     print(f"\n{'='*80}")
-    print("Running MAPF comparison suites")
-    print(f"  Environments: {len(experiment_instance_names)}")
+    print("MAPF Comparison Experiment")
+    print(f"{'='*80}")
+    print(f"  Environments: {experiment_instance_names}")
+    print(f"  Agent counts: {num_agents_test}")
+    print(f"  Trials per combo: {num_trials_per_combination}")
+    print(f"  Runtime limit: {runtime_limit}s ({runtime_limit//60}min)")
     print(f"  Parallel workers: {args.parallel}")
     print(f"  GPUs: {gpu_ids}")
+    print(f"\n  MMF planners (FlowMatching): {mmf_multi_agent_planners if mmf_multi_agent_planners else 'SKIPPED'}")
+    print(f"  MMD planners (Diffusion/MPD): {mmd_multi_agent_planners if mmd_multi_agent_planners else 'SKIPPED'}")
     print(f"{'='*80}\n")
 
     # Create configs for each environment

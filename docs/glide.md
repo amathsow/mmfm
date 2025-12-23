@@ -1,94 +1,57 @@
-# Hydrodynamic Flow Matching (HFM)
+# GLIDE: Generative Learned Inertial Decoupled Execution
 
 ## A Physics-Based Approach to Multi-Agent Coordination
 
 **Author:** Auto-generated documentation  
 **Date:** December 2024  
-**Implementation:** `mmf/planners/multi_agent/hyflow.py`
+**Implementation:** `mmf/planners/multi_agent/glide.py`
 
 ---
 
 ## 1. Overview
 
-Hydrodynamic Flow Matching (HFM) is a novel, solver-free approach to multi-agent path planning that reframes the coordination problem as **computational fluid dynamics**. Instead of treating agents as discrete circles avoiding each other, HFM treats the entire swarm as a **compressible fluid** flowing toward individual goals.
+GLIDE (**G**enerative **L**earned **I**nertial **D**ecoupled **E**xecution) is a solver-free approach to multi-agent path planning. It combines Flow Matching trajectory priors with reactive collision avoidance using dynamic mass-weighted repulsion.
 
 ### Key Innovation
 
-| Traditional MAPF | Hydrodynamic Flow Matching |
+| Traditional MAPF | GLIDE |
 |------------------|---------------------------|
-| Discrete collision checks | Continuous density fields |
-| Combinatorial search (A*, CBS) | Physics simulation |
-| Hard constraints | Soft pressure forces |
-| O(N!) worst case | O(N) linear complexity |
-| Sequential planning | Parallel, decentralized |
+| Discrete collision checks | Continuous pairwise forces |
+| Combinatorial search (A*, CBS) | Reactive coordination |
+| Hard constraints | Soft repulsion + hard projection |
+| O(N!) worst case | O(N²) pairwise |
+| Sequential planning | Parallel rails, reactive execution |
 
 ---
 
-## 2. Mathematical Foundation
+## 2. Mathematical Foundation (as implemented)
 
-### 2.1 The Governing Equation
+### 2.1 The Governing Equation (Composite Vector Field)
 
-HFM solves a simplified **Navier-Stokes equation** for each agent:
+GLIDE uses a **composite vector field** for each agent:
 
-$$\dot{x}_i = \underbrace{v_\theta(t, x_i)}_{\text{Goal Advection}} - \underbrace{\lambda \nabla P(\rho_i)}_{\text{Pressure Gradient}}$$
+$$\dot{x}_i = \underbrace{v^{\text{adv}}_i(x_i;\bar{\tau}_i)}_{\text{Rail Advection}} \;+\; \underbrace{\lambda \, f^{\text{rep}}_i(x_{1:N}, g_{1:N})}_{\text{Pairwise Repulsion}}$$
 
 Where:
 - $x_i \in \mathbb{R}^2$ — Position of agent $i$
-- $v_\theta(t, x_i)$ — Pre-trained Flow Matching model (pulls toward goal)
-- $\nabla P(\rho_i)$ — Pressure gradient (pushes away from crowds)
-- $\lambda$ — Balance coefficient between goal-seeking and collision avoidance
+- $v^{\text{adv}}_i$ — Rail-following velocity (hybrid time-based + catch-up)
+- $f^{\text{rep}}_i$ — Smooth, finite-support pairwise repulsion
+- $\lambda$ — Balance between rail tracking and collision avoidance (annealed in recovery phase)
 
-### 2.2 Smoothed Particle Hydrodynamics (SPH)
+### 2.2 Pairwise Repulsion (Pressure Surrogate)
 
-We use SPH to compute local density around each agent. The density at agent $i$ is:
+For computational efficiency and robustness, GLIDE uses **direct pairwise repulsion** (inspired by social force models):
 
-$$\rho_i = \sum_{j=1}^{N} m_j \cdot W(\|x_i - x_j\|, h)$$
-
-Where:
-- $m_j$ — **Dynamic mass** of agent $j$ (see Section 3)
-- $h$ — Smoothing length (radius of "personal bubble")
-- $W(r, h)$ — SPH kernel function
-
-**Note:** Unlike traditional SPH with uniform mass, we use **dynamic mass** based on distance to goal. This creates emergent priority behavior.
-
-#### Cubic Spline Kernel
-
-We use the standard cubic spline kernel:
-
-$$W(r, h) = \sigma \cdot \begin{cases}
-1 - \frac{3}{2}q^2 + \frac{3}{4}q^3 & \text{if } 0 \leq q < 1 \\
-\frac{1}{4}(2 - q)^3 & \text{if } 1 \leq q < 2 \\
-0 & \text{if } q \geq 2
-\end{cases}$$
-
-Where $q = r/h$ and $\sigma = \frac{10}{7\pi h^2}$ (2D normalization).
-
-### 2.3 Pressure Model (Tait Equation of State)
-
-The pressure is computed using the **Tait equation**:
-
-$$P(\rho) = k \left[ \left(\frac{\rho}{\rho_0}\right)^\gamma - 1 \right]$$
-
-Where:
-- $k$ — Stiffness coefficient (how hard agents push back)
-- $\rho_0$ — Rest density (activation threshold)
-- $\gamma$ — Nonlinearity exponent (2-3 for robotics)
-
-**Physical Interpretation:**
-- $\rho < \rho_0$: No pressure (agents ignore each other)
-- $\rho > \rho_0$: Positive pressure (repulsion begins)
-- Higher $\gamma$: More tolerant at distance, stiffer up close
-
-### 2.4 Simplified Pairwise Repulsion
-
-For computational efficiency, we simplify the pressure gradient to **direct pairwise repulsion**:
-
-$$F_i^{\text{pressure}} = \sum_{j \neq i} k \cdot \text{ReLU}\left(1 - \frac{r_{ij}}{r_{\text{act}}}\right)^\gamma \cdot \hat{r}_{ij}$$
+$$f_i^{\text{rep}} = \sum_{j \neq i} \frac{1}{m_i}\; k \cdot \text{ReLU}\left(1 - \frac{r_{ij}}{r_{\text{act}}}\right)^\gamma \cdot \hat{r}_{ij}$$
 
 Where:
 - $r_{ij} = \|x_i - x_j\|$ — Distance between agents
-- $r_{\text{act}}$ — Activation radius (2.5× collision radius)
+- $r_{\text{act}}$ — Activation radius (≈ $3\times$ collision radius in code)
 - $\hat{r}_{ij}$ — Unit vector from $j$ to $i$
+- $m_i$ — Dynamic mass (Section 3), scaling acceleration via $a = F/m$
+
+> Note: Earlier iterations included density $\rho$ and an equation-of-state pressure $P(\rho)$ (Tait EOS).  
+> The **current** `glide.py` does **not** compute density $\rho$ or use $\rho_0$; those were removed for clarity.
 
 ---
 
@@ -102,7 +65,7 @@ Traditional approaches have issues:
 
 ### 3.2 Dynamic Mass Based on Goal Distance
 
-HFM uses **dynamic mass** - a physics-native approach where mass changes based on distance to goal:
+GLIDE uses **dynamic mass** - a physics-native approach where mass changes based on distance to goal:
 
 $$m_i(t) = m_{\max} - (m_{\max} - m_{\min}) \cdot \frac{\|x_i(t) - g_i\|}{\max_j \|x_j(t) - g_j\|}$$
 
@@ -186,12 +149,12 @@ Before (deadlock):     After (spiral):
 ## 5. Algorithm
 
 ```python
-def HydrodynamicFlowMatching(agents, goals, FM_model):
+def GLIDE(agents, goals, FM_model):
     # Step 1: Compute FM rails (no inter-agent constraints)
     # Sequential is faster than parallel due to GPU contention
     rails = [FM_model.plan(start, goal) for start, goal in zip(starts, goals)]
     
-    # Step 2: Hydrodynamic simulation (vectorized, GPU-accelerated)
+    # Step 2: GLIDE execution (vectorized, GPU-accelerated)
     for t in range(horizon):
         # 2a. Get advection velocity from FM rails
         v_advection = get_rail_velocity(positions, rails, t)
@@ -229,25 +192,25 @@ def HydrodynamicFlowMatching(agents, goals, FM_model):
 | `collision_radius` | `params.vertex_constraint_radius` | 0.12m |
 | `horizon` | `params.horizon` | 64 steps |
 | `dt` | `trajectory_duration / horizon` | 0.078s |
-| `goal_tolerance` | `collision_radius` | 0.12m |
+| `goal_tolerance` | `robot_radius` | 0.05m |
 
 ### 3 Core Tunable Parameters
 
 | Parameter | Symbol | Default | Description |
 |-----------|--------|---------|-------------|
 | **Stiffness** | $k$ | 30.0 | Repulsion strength |
-| **Pressure coefficient** | $\lambda$ | 0.15 | Task vs Safety balance |
-| **Mass ratio** | $m_{\max}/m_{\min}$ | 2.0 | Priority strength |
+| **Pressure coefficient** | $\lambda$ | 0.10 | Task vs Safety balance |
+| **Mass ratio** | $m_{\max}/m_{\min}$ | 3.0 | Priority strength |
 
 ### Auto-Derived (from core params)
 
 | Parameter | Formula | Value |
 |-----------|---------|-------|
-| Smoothing length | `collision_radius × 2.5` | 0.30m |
+| Activation radius | `collision_radius × 3.0` | 0.36m |
 | Max velocity | `2 × 1.6 / trajectory_duration` | 0.64 m/s |
 | Lookahead | `horizon // 12` | 5 steps |
 | Nonlinearity $\gamma$ | fixed | 2.5 |
-| Rotation bias $\beta$ | fixed | 0.2 |
+| Rotation bias | disabled | 0.0 |
 | Velocity smoothing | fixed | 0.1 |
 
 ### Tuning Guide
@@ -276,7 +239,7 @@ def HydrodynamicFlowMatching(agents, goals, FM_model):
 | Phase | Time | % |
 |-------|------|---|
 | FM rails | ~30s | 99% |
-| SPH simulation | ~0.1s | <1% |
+| Inertial coordination | ~0.1s | <1% |
 | **Total** | ~30s | - |
 
 **Note:** Parallel execution causes GPU contention and is actually slower.
@@ -285,7 +248,7 @@ Multi-GPU parallelization would require explicit device assignment per agent.
 
 For 10 agents with 64 timesteps:
 - FM rails: ~30s (99% of time)
-- SPH simulation: ~0.1s (< 1% of time)
+- Inertial coordination: ~0.1s (< 1% of time)
 
 ---
 
@@ -297,9 +260,9 @@ For 10 agents with 64 timesteps:
 | Prioritized Planning | ❌ | ✅ Sequential | Hard | O(N²) |
 | ORCA | ❌ | ✅ LP | Hard | O(N²) |
 | MPPI | ❌ | ❌ Sampling | Soft | O(N×K×T) |
-| **HFM (Ours)** | ❌ | ❌ Physics | Soft | O(N²) |
+| **GLIDE (Ours)** | ❌ | ❌ Reactive | Soft | O(N²) |
 
-**HFM Advantages:**
+**GLIDE Advantages:**
 1. No combinatorial explosion (unlike CBS)
 2. No sequential bottleneck (unlike PP)
 3. Smooth trajectories (unlike ORCA)
@@ -310,8 +273,8 @@ For 10 agents with 64 timesteps:
 
 ## 9. References
 
-1. **Smoothed Particle Hydrodynamics**  
-   Monaghan, J.J. (1992). "Smoothed particle hydrodynamics." Annual Review of Astronomy and Astrophysics.
+1. **Social Force Model**  
+   Helbing, D. & Molnár, P. (1995). "Social force model for pedestrian dynamics." Physical Review E.
 
 2. **Flow Matching for Generative Modeling**  
    Lipman, Y. et al. (2022). "Flow Matching for Generative Modeling." ICLR.
@@ -319,11 +282,8 @@ For 10 agents with 64 timesteps:
 3. **Prioritized Planning**  
    Silver, D. (2005). "Cooperative Pathfinding." AIIDE.
 
-4. **Tait Equation of State**  
-   Batchelor, G.K. (1967). "An Introduction to Fluid Dynamics." Cambridge University Press.
-
-5. **Navier-Stokes Equations**  
-   Chorin, A.J. & Marsden, J.E. (1993). "A Mathematical Introduction to Fluid Mechanics."
+4. **Multi-Robot Motion Planning with Diffusion Models**  
+   Shaoul, Y. et al. (2025). "Multi-Robot Motion Planning with Diffusion Models." ICLR.
 
 ---
 
@@ -331,8 +291,8 @@ For 10 agents with 64 timesteps:
 
 ### File Structure
 ```
-mmf/planners/multi_agent/hyflow.py
-├── HyFlowPlanner (main class)
+mmf/planners/multi_agent/glide.py
+├── GLIDEPlanner (main class)
 │   ├── __init__() - Initialize (same interface as PP/CBS)
 │   ├── plan() - Main planning loop
 │   ├── _compute_fm_rails() - Sequential FM rail generation
@@ -348,11 +308,11 @@ mmf/planners/multi_agent/hyflow.py
 1. **Sequential FM rails**: GPU contention makes parallel execution slower
 2. **Derived parameters**: Most params derived from `mmf_params.py` (only 3 tunable)
 3. **Same interface as PP/CBS**: Drop-in replacement, uses same initialization
-4. **Vectorized SPH**: All SPH computations use PyTorch for GPU acceleration
-3. **Soft + Hard constraints**: SPH provides smooth avoidance, with a hard safety net as backup
-4. **Dynamic priority**: Prevents starvation, ensures all agents reach goals
+4. **Vectorized repulsion**: All pairwise computations use PyTorch for GPU acceleration
+5. **Soft + Hard constraints**: Pairwise repulsion provides smooth avoidance, with a hard safety projection as backup
+6. **Dynamic mass**: Prevents starvation, ensures all agents reach goals
 
 ---
 
-*This document describes the implementation in `mmf/planners/multi_agent/hyflow.py`.*
+*This document describes the implementation in `mmf/planners/multi_agent/glide.py`.*
 
