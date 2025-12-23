@@ -148,3 +148,53 @@ Unknown multi agent planner class: HyFlowThis is for single_trial_config:
             Single Agent Planner: FlowMatching
             Instance: EnvEmpty2DRobotPlanarDiskRandom
         
+Unknown multi agent planner class: HyFlowThis is for single_trial_config: 
+        Trial Config:
+            Time Str: 2025-12-23-14-16-08
+            Trial Number: 0
+            Num Agents: 20
+            Stagger Start Time: 0
+            Multi-agent Planner Class: HyFlow
+            Single Agent Planner: FlowMatching
+            Instance: EnvEmpty2DRobotPlanarDiskRandom
+        
+Unknown multi agent planner class: HyFlowThis is for single_trial_config: 
+        Trial Config:
+            Time Str: 2025-12-23-14-16-08
+            Trial Number: 1
+            Num Agents: 20
+            Stagger Start Time: 0
+            Multi-agent Planner Class: HyFlow
+            Single Agent Planner: FlowMatching
+            Instance: EnvEmpty2DRobotPlanarDiskRandom
+        
+Unknown multi agent planner class: HyFlowThis is for single_trial_config: 
+        Trial Config:
+            Time Str: 2025-12-23-14-16-08
+            Trial Number: 2
+            Num Agents: 20
+            Stagger Start Time: 0
+            Multi-agent Planner Class: HyFlow
+            Single Agent Planner: FlowMatching
+            Instance: EnvEmpty2DRobotPlanarDiskRandom
+        
+Unknown multi agent planner class: HyFlowThis is for single_trial_config: 
+        Trial Config:
+            Time Str: 2025-12-23-14-16-08
+            Trial Number: 3
+            Num Agents: 20
+            Stagger Start Time: 0
+            Multi-agent Planner Class: HyFlow
+            Single Agent Planner: FlowMatching
+            Instance: EnvEmpty2DRobotPlanarDiskRandom
+        
+Unknown multi agent planner class: HyFlowThis is for single_trial_config: 
+        Trial Config:
+            Time Str: 2025-12-23-14-16-08
+            Trial Number: 4
+            Num Agents: 20
+            Stagger Start Time: 0
+            Multi-agent Planner Class: HyFlow
+            Single Agent Planner: FlowMatching
+            Instance: EnvEmpty2DRobotPlanarDiskRandom
+        
