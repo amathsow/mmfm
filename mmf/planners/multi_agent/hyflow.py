@@ -209,8 +209,8 @@ class HyFlowPlanner:
         progress_idx = torch.zeros(self.num_agents, dtype=torch.long, device=self.tensor_args["device"])
 
         # Extended horizon: allow extra steps for goal-reaching
-        # Base horizon from FM + up to 50% extra for recovery
-        max_horizon = int(self.horizon * 1.5)
+        # Base horizon from FM + up to 100% extra for recovery
+        max_horizon = int(self.horizon * 2.0)
         
         # Trajectory storage [num_agents, max_horizon, 4]
         trajectories = torch.zeros((self.num_agents, max_horizon, 4), **self.tensor_args)
@@ -254,9 +254,14 @@ class HyFlowPlanner:
             pressure_force = self._compute_pressure_gradient(positions, goals)
             
             # === Step 3: Combine advection and pressure ===
-            # Pressure stays constant - collision avoidance is always important
-            # The dynamic mass system handles priority (closer to goal = heavier)
-            effective_lambda = self.pressure_lambda
+            # Reduce pressure in "recovery phase" (beyond base horizon) to help stragglers
+            # This lets agents who were pushed off course recover and reach their goals
+            if t < self.horizon:
+                effective_lambda = self.pressure_lambda
+            else:
+                # Linear decay from 100% to 30% during recovery phase
+                recovery_progress = (t - self.horizon) / (max_horizon - self.horizon)
+                effective_lambda = self.pressure_lambda * (1.0 - 0.7 * recovery_progress)
             
             v_new = v_advection + effective_lambda * pressure_force
             
@@ -665,8 +670,19 @@ class HyFlowPlanner:
         return result
 
     def _count_collisions(self, paths_l: List[torch.Tensor]) -> int:
-        """Count number of collisions in trajectories."""
+        """
+        Count number of collisions in trajectories.
+        
+        Uses MMD's collision check threshold: 2.1 × robot_radius
+        (NOT vertex_constraint_radius which is 2.4 × robot_radius used for planning)
+        
+        This matches check_rr_collisions in robot_planar_disk.py:
+            margin = 2.1 * self.radius
+        """
         num_collisions = 0
+        
+        # MMD collision threshold: 2.1 × radius (looser than planning constraint)
+        collision_threshold = 2.1 * self.robot_radius  # 0.105m vs 0.12m planning
         
         # Get actual trajectory length (may be extended beyond base horizon)
         traj_len = paths_l[0].shape[0] if paths_l else 0
@@ -675,7 +691,7 @@ class HyFlowPlanner:
             positions_t = torch.stack([path[t, :2] for path in paths_l])
             diff = positions_t.unsqueeze(1) - positions_t.unsqueeze(0)
             dist = torch.norm(diff, dim=2)
-            collisions = (dist < self.collision_radius) & (dist > 1e-6)
+            collisions = (dist < collision_threshold) & (dist > 1e-6)
             num_collisions += torch.sum(collisions).item() // 2
 
         return num_collisions
