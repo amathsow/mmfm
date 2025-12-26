@@ -2,9 +2,6 @@
 
 ## A Two-Stage Approach to Multi-Agent Motion Planning
 
-**Author:** Auto-generated documentation  
-**Date:** December 2024  
-**Implementation:** `mmf/planners/multi_agent/glide.py`
 
 ---
 
@@ -576,7 +573,4 @@ for i in range(self.num_agents):
 | Determinism | Depends on search | Fully deterministic |
 
 ---
-
-*This document describes the implementation in `mmf/planners/multi_agent/glide.py`.*
-*Last updated: December 2024*
 

@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--out", type=str, default="", help="Output PNG path (default: same as CSV but .png)")
     parser.add_argument("--by_env", action="store_true", help="Also generate one plot per environment")
     parser.add_argument("--env", type=str, default="", help="Only plot a single environment (exact match)")
+    parser.add_argument("--no-std", action="store_true", help="Don't show standard deviation bands")
     args = parser.parse_args()
 
     mmfm_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
@@ -68,18 +69,16 @@ def main():
     metric_specs = [
         ("success_rate", "Success rate", (0.0, 1.05), False),
         ("avg_planning_time", "Planning time (s)", None, True),
-        ("avg_num_collisions_in_solution", "Collisions in solution", None, False),
-        ("avg_path_length_per_agent", "Path length / agent", None, False),
         ("avg_data_adherence", "Data adherence", (0.0, 1.05), False),
     ]
     metric_specs = [m for m in metric_specs if m[0] in df.columns]
     if not metric_specs:
         raise ValueError("No recognized metric columns found to plot.")
 
-    def make_plot(df_plot: "pd.DataFrame", out_png: str, title_suffix: str = ""):
+    def make_plot(df_plot: "pd.DataFrame", out_png: str, title_suffix: str = "", show_std: bool = True):
         group_cols = ["comparison_method", "num_agents"]
         mean_df = df_plot.groupby(group_cols)[[m[0] for m in metric_specs]].mean().reset_index()
-        std_df = df_plot.groupby(group_cols)[[m[0] for m in metric_specs]].std().reset_index()
+        std_df = df_plot.groupby(group_cols)[[m[0] for m in metric_specs]].std().reset_index() if show_std else None
         methods = sorted(mean_df["comparison_method"].unique().tolist())
 
         n_plots = len(metric_specs)
@@ -94,21 +93,27 @@ def main():
 
             for method in methods:
                 sub_mean = mean_df[mean_df["comparison_method"] == method].sort_values("num_agents")
-                sub_std = std_df[std_df["comparison_method"] == method].sort_values("num_agents")
                 if sub_mean.empty:
                     continue
+
+                # For non-success metrics, filter out points where success_rate is 0
+                if col != "success_rate" and "success_rate" in sub_mean.columns:
+                    sub_mean = sub_mean[sub_mean["success_rate"] > 0]
+                    if sub_mean.empty:
+                        continue
 
                 x = sub_mean["num_agents"].to_numpy()
                 y = sub_mean[col].to_numpy()
                 ax.plot(x, y, marker="o", linewidth=2, label=method)
 
-                y_std = sub_std[col].to_numpy() if col in sub_std.columns else None
-                if y_std is not None and not pd.isna(y_std).all():
-                    ax.fill_between(x, y - y_std, y + y_std, alpha=0.15)
+                if show_std and std_df is not None:
+                    sub_std = std_df[std_df["comparison_method"] == method].sort_values("num_agents")
+                    y_std = sub_std[col].to_numpy() if col in sub_std.columns else None
+                    if y_std is not None and not pd.isna(y_std).all():
+                        ax.fill_between(x, y - y_std, y + y_std, alpha=0.15)
 
             ax.set_title(title)
             ax.set_xlabel("num_agents")
-            ax.grid(True, alpha=0.3)
             if ylim is not None:
                 ax.set_ylim(*ylim)
             if logy:
@@ -132,7 +137,8 @@ def main():
 
     # Overall plot (aggregated over environments)
     out_png = args.out or csv_path.replace(".csv", ".png")
-    make_plot(df, out_png, title_suffix=" (aggregated)")
+    show_std = not args.no_std
+    make_plot(df, out_png, title_suffix=" (aggregated)", show_std=show_std)
 
     # Per-environment plots
     if args.by_env:
@@ -143,7 +149,7 @@ def main():
             df_env = df[df["environment"] == env].copy()
             env_safe = env.replace("/", "_")
             out_env = out_png.replace(".png", f"__{env_safe}.png")
-            make_plot(df_env, out_env, title_suffix=f" ({env})")
+            make_plot(df_env, out_env, title_suffix=f" ({env})", show_std=show_std)
 
 
 if __name__ == "__main__":

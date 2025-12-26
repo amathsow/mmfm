@@ -252,7 +252,7 @@ if __name__ == "__main__":
         
         # Full planner suites
         # MMF: Flow Matching based planners
-        mmf_multi_agent_planners = ["GLIDE", "PP", "PaPS", "FMPBS"]
+        mmf_multi_agent_planners = ["GLIDE","PaPS"]
         # MMD: Diffusion (MPD) based planners  
         mmd_multi_agent_planners = ["PP", "ECBS"]
         
