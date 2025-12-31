@@ -21,7 +21,7 @@ class MMFParams:
     # ODE Integration Methods:
     # Custom implementations: 'euler' (fast), 'rk4' (recommended), 'rkf45' (high accuracy)
     # torchdiffeq (requires: pip install torchdiffeq): 'dopri5', 'dopri8', 'adaptive_heun', 'bosh3'
-    sampling_method = 'euler'  # RECOMMENDED: 'rk4' for best speed/accuracy balance
+    sampling_method = 'rkf45'  # RECOMMENDED: 'rk4' for best speed/accuracy balance
     clip_vector_field_magnitude = None  # Set to float (e.g., 10.0) for numerical stability if needed
     
     # torchdiffeq-specific parameters (only used with dopri5/dopri8/adaptive_heun/bosh3)

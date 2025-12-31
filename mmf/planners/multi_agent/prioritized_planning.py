@@ -133,28 +133,27 @@ class PrioritizedPlanning:
     # ---------------------------
     def plan(self, runtime_limit=1000, **kwargs):
         """
-        Plan a path from start to goal using discrete MMF+PP.
-        Sequential constraint accumulation: Agent 0 has 0 constraints, Agent 1 has 1 constraint, etc.
+        Sequential Prioritized Planning.
+
+        Each agent plans in order, with all previously planned agents' paths
+        becoming constraints for subsequent agents.
+
+        Agent 0: plans with no constraints
+        Agent 1: plans with Agent 0's path as constraint
+        Agent 2: plans with Agent 0 and 1's paths as constraints
+        ...
         """
-        startt = time.time()
+        start_time = time.time()
         success_status = TrialSuccessStatus.UNKNOWN
-        
-        # Empty root node to store planned paths
+
+        # Create root SearchState to store planned paths
         root = SearchState([], [])
-        
-        # Plan agents sequentially with increasing constraints
-        for i in range(len(self.low_level_planner_l)):
-            # Create constraints from previously planned agents (discrete approach)
+
+        # Plan agents sequentially in priority order (by agent ID)
+        for i in range(self.num_agents):
+            # Create constraints from all previously planned agents
             constraint_l = self.create_soft_constraints_from_other_agents_paths(root, agent_id=i)
-            
-            # Make constraints hard for priority-based planning
-            for c in constraint_l:
-                c.is_soft = False
-                # Clip to valid time range
-                c.t_range_l = [(max(0, min(t_range[0], params.horizon - 1)),
-                               min(params.horizon - 1, t_range[1]))
-                              for t_range in c.t_range_l]
-            
+
             # Plan this agent using Flow Matching with constraints
             planner_output = self.low_level_planner_l[i](
                 self.start_state_pos_l[i],
@@ -162,55 +161,46 @@ class PrioritizedPlanning:
                 constraints_l=constraint_l,
                 **kwargs
             )
-            # Check for failure BEFORE updating any state
+
+            # Check for planning failure
             if planner_output.trajs_final_free_idxs.shape[0] == 0:
-                print(f"Agent {i} failed to find solution with {len(constraint_l)} constraints")
+                print(f"{RED}Agent {i} failed to find solution with {len(constraint_l)} constraints{RESET}")
                 success_status = TrialSuccessStatus.FAIL_NO_SOLUTION
                 break
-            
+
             # Get best trajectory index
             ix_best_traj = planner_output.idx_best_traj
-            
+
             # Update the root node with trajectories and best index
             root.path_bl.append(planner_output.trajs_final)
             root.ix_best_path_in_batch_l.append(ix_best_traj)
-            root.conflict_l = self.get_conflicts(root)
-            # Check if this agent i should use another path that has fewer conflicts.
-            for ix_traj in planner_output.trajs_final_free_idxs:
-                temp_state = root.get_copy()
-                temp_state.ix_best_path_in_batch_l[i] = ix_traj
-                conflict_l = self.get_conflicts(temp_state)
-                if root.conflict_l is None:
-                    root.ix_best_path_in_batch_l[i] = ix_traj
-                    root.conflict_l = conflict_l
-                if len(conflict_l) < len(root.conflict_l):
-                    print(f'Found a path with fewer conflicts: {len(conflict_l)} < {len(root.conflict_l)}')
-                    root.ix_best_path_in_batch_l[i] = ix_traj
-                    root.conflict_l = conflict_l
-            # Check if the runtime limit has been reached.
-            if time.time() - startt > runtime_limit:
-                print('Runtime limit reached.')
+
+            # Check if the runtime limit has been reached
+            if time.time() - start_time > runtime_limit:
+                print(f'{YELLOW}Runtime limit reached.{RESET}')
                 success_status = TrialSuccessStatus.FAIL_RUNTIME_LIMIT
                 break
-        # Extract the best path from the batch.
-        best_path_l = [root.path_bl[i][ix_best_path_in_batch].squeeze(0) for i, ix_best_path_in_batch in
-                       enumerate(root.ix_best_path_in_batch_l)]
-        # Check for conflicts.
+
+        # Extract the best path from the batch
+        best_path_l = [root.path_bl[i][ix_best_path_in_batch].squeeze(0)
+                      for i, ix_best_path_in_batch in enumerate(root.ix_best_path_in_batch_l)]
+
+        # Check for conflicts
         conflict_l = self.get_conflicts(root)
-        print(f'Conflicts root node: {len(conflict_l)}')
-        
+        print(f'{CYAN}Conflicts: {len(conflict_l)}{RESET}')
+
         if success_status == TrialSuccessStatus.UNKNOWN:
             if len(conflict_l) > 0:
                 success_status = TrialSuccessStatus.FAIL_COLLISION_AGENTS
             else:
                 success_status = TrialSuccessStatus.SUCCESS
-        
+
         # Global pad before returning
         best_path_l = global_pad_paths(best_path_l, self.start_time_l)
-        
-        planning_time = time.time() - startt
-        print(f' Planning times: {planning_time}')
-        
+
+        planning_time = time.time() - start_time
+        print(f'{GREEN}Planning time: {planning_time:.2f}s{RESET}')
+
         return best_path_l, 0, success_status, len(conflict_l)
 
 
@@ -244,10 +234,10 @@ class PrioritizedPlanning:
                         # Use same constraint radius as MMD+PP
                         radius_l.append(params.vertex_constraint_radius)
         if len(q_l) > 0:
-            soft_constraint = MultiPointConstraint(q_l=q_l, t_range_l=t_range_l)
-            soft_constraint.radius_l = radius_l
-            soft_constraint.is_soft = True
-            agent_constraint_l.append(soft_constraint)
+            hard_constraint = MultiPointConstraint(q_l=q_l, t_range_l=t_range_l)
+            hard_constraint.radius_l = radius_l
+            hard_constraint.is_soft = False  # PP uses HARD constraints to guarantee no collisions
+            agent_constraint_l.append(hard_constraint)
         return agent_constraint_l
 
     

@@ -48,6 +48,7 @@ from mmf.common import is_multi_agent_start_goal_states_valid
 from mmf.config.mmf_params import MMFParams as params
 from mmf.planners.single_agent.flow_matching_planner import FlowMatchingPlanner
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer, create_fig_and_axes
+from torch_robotics.trajectory.utils import interpolate_traj_via_points
 
 CYAN = '\033[96m'
 RED = '\033[91m'
@@ -64,12 +65,6 @@ class GLIDEPlanner:
     1. RAILS: FM-generated single-agent trajectory priors (decoupled)
     2. COMPOSITE FIELD: Rail-tracking + pairwise repulsion (online)
     3. DYNAMIC MASS: Goal-distance-based inertia for implicit priority
-    
-    Key properties:
-    - Solver-free: No A*, CBS, or combinatorial search
-    - Decoupled: Rail generation independent across robots
-    - Smooth: Continuous repulsion + mass-weighted yielding
-    - Safe: Hard separation projection as backstop
     """
 
     def __init__(self, low_level_planner_l: List[FlowMatchingPlanner],
@@ -77,16 +72,13 @@ class GLIDEPlanner:
                  start_time_l=None, reference_robot=None, reference_task=None, **kwargs):
         """
         Initialize GLIDE planner.
-        
-        Same interface as PrioritizedPlanning and CBS for drop-in compatibility.
         """
         # Set the low level planners
         self.low_level_planner_l = low_level_planner_l
         self.num_agents = len(start_state_pos_l)
         self.start_state_pos_l = start_state_pos_l
         self.goal_state_pos_l = goal_state_pos_l
-        
-        # Agent colors (same colormap as PP)
+        # Agent colors 
         self.agent_color_l = plt.cm.get_cmap('tab20')(torch.linspace(0, 1, self.num_agents))
         
         # Start times
@@ -95,7 +87,7 @@ class GLIDEPlanner:
         else:
             self.start_time_l = start_time_l
 
-        # Reference robot and task (same logic as PP)
+        # Reference robot and task
         if reference_robot is None:
             print(CYAN + 'Using the first robot in the low level planner list as the reference robot.' + RESET)
             self.reference_robot = self.low_level_planner_l[0].robot
@@ -110,7 +102,7 @@ class GLIDEPlanner:
         self.tensor_args = self.low_level_planner_l[0].tensor_args
         self.results_dir = self.low_level_planner_l[0].results_dir
         
-        # Validate start/goal states (same as PP - fail fast)
+        # Validate start/goal states 
         if not is_multi_agent_start_goal_states_valid(
             self.reference_robot, self.reference_task,
             self.start_state_pos_l, self.goal_state_pos_l):
@@ -131,15 +123,16 @@ class GLIDEPlanner:
         # CORE PARAMETERS (3 key params that control behavior)
         # ============================================================
         # k: Repulsion strength (higher = stronger collision avoidance)
-        self.pressure_k = float(kwargs.get("pressure_k", 30.0))
+        # Keep moderate (10) to avoid pushing agents far off their rails
+        self.pressure_k = float(kwargs.get("pressure_k", 10.0))
         
         # λ: Task vs Safety balance (lower = prioritize reaching goal)
-        # Reduced to prevent agents from being pushed too far off course
-        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.10))
+        # Very low (0.05) to keep agents on collision-free rails
+        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.05))
         
         # mass_ratio: How much heavier agents become near goal
         # Higher ratio = agents near goal push through more effectively
-        self.mass_ratio = float(kwargs.get("mass_ratio", 3.0))  # 3:1 ratio
+        self.mass_ratio = float(kwargs.get("mass_ratio", 10.0))  # 10:1 ratio for strong priority
         self.mass_min = 1.0
         self.mass_max = self.mass_min * self.mass_ratio
         
@@ -152,18 +145,12 @@ class GLIDEPlanner:
         # Pressure nonlinearity (2.5 = smooth falloff)
         self.pressure_gamma = 2.5
         
-        # Rotation bias DISABLED (kept for ablations; default 0.0)
-        self.rotation_bias = 0.0
-        
         # Max velocity: derived from typical distance / trajectory time
         # Typical distance ~1.6m (circle swap), time = 5s → v ≈ 0.32, use 2x headroom
         self.max_velocity = 2.0 * 1.6 / params.trajectory_duration  # ≈ 0.64 m/s
         
         # Lookahead: ~8% of horizon (5 steps for 64 step horizon)
         self.lookahead_steps = max(3, params.horizon // 12)
-        
-        # Velocity smoothing (0.1 = 10% old velocity, 90% new)
-        self.velocity_smoothing = 0.1
 
         # Statistics
         self.fm_query_time = 0.0
@@ -172,6 +159,10 @@ class GLIDEPlanner:
         # Cached FM rails (computed once as prior)
         self._rails_pos_nh2 = None
         self._rails_vel_nh2 = None
+        
+        # Paper figure generation (enabled via kwargs)
+        self.generate_paper_figures = kwargs.get("generate_paper_figures", False)
+        self.paper_figures_dir = kwargs.get("paper_figures_dir", None)
 
     def plan(self, runtime_limit: float = 900, **kwargs):
         """
@@ -195,8 +186,6 @@ class GLIDEPlanner:
 
         start_time = time.time()
 
-        # Note: Start/goal validation done in __init__ (fail fast)
-
         # Initialize state [num_agents, 2]
         positions = torch.stack([s.clone() for s in self.start_state_pos_l]).to(**self.tensor_args)
         velocities = torch.zeros_like(positions)
@@ -209,10 +198,29 @@ class GLIDEPlanner:
         self.fm_query_time = time.time() - t_fm_start
         print(f"  FM rails computed in {self.fm_query_time:.2f}s")
         
+        # === PAPER FIGURE: Stage 1 - Rails ===
+        if self.generate_paper_figures:
+            paper_dir = self.paper_figures_dir or os.path.join(self.results_dir, "paper_figures")
+            print(f"{CYAN}Generating paper figures to: {paper_dir}{RESET}")
+            self.render_paper_figure(
+                positions, goals, timestep=0, stage="1_rails",
+                output_dir=paper_dir, show_rails=True,
+                title="Stage 1: FM Rail Generation (Decoupled)"
+            )
+            # Compute evenly spaced coordination snapshots (skip t=0, include t=horizon-1)
+            num_coord_snapshots = 8
+            timesteps = [
+                max(1, int((i + 1) * self.horizon / (num_coord_snapshots)))
+                for i in range(num_coord_snapshots - 1)
+            ]
+            timesteps.append(self.horizon - 1)  # Always include final frame (100%)
+            self._paper_viz_timesteps = sorted(set(timesteps))
+            self._paper_viz_count = 0
+            print(f"  Coordination snapshots at t={self._paper_viz_timesteps}")
+        
         # Progress indices for rail following
         progress_idx = torch.zeros(self.num_agents, dtype=torch.long, device=self.tensor_args["device"])
 
-        # Extended horizon: allow extra steps for goal-reaching
         # Base horizon from FM + up to 100% extra for recovery
         max_horizon = int(self.horizon * 2.0)
         
@@ -232,6 +240,17 @@ class GLIDEPlanner:
             # Record state
             trajectories[:, t, :2] = positions
             trajectories[:, t, 2:] = velocities
+            
+            # === PAPER FIGURE: Stage 2 - Coordination snapshots ===
+            if self.generate_paper_figures and t in self._paper_viz_timesteps:
+                self._paper_viz_count += 1
+                paper_dir = self.paper_figures_dir or os.path.join(self.results_dir, "paper_figures")
+                progress_pct = int(100 * t / self.horizon)
+                self.render_paper_figure(
+                    positions, goals, timestep=t, stage=f"2_coord_{self._paper_viz_count}",
+                    output_dir=paper_dir, show_rails=True,
+                    title=f"Stage 2: Coordination (t={t}, {progress_pct}%)"
+                )
 
             # Check goal progress
             dists_to_goal = torch.norm(positions - goals, dim=1)
@@ -255,22 +274,16 @@ class GLIDEPlanner:
             v_advection = self._get_advection_velocity(positions, goals, progress_idx, rail_t)
             
             # === Step 2: Compute repulsive pressure force ===
+            # Note: pressure uses dynamic mass (agents near goal/obstacles are heavier)
             pressure_force = self._compute_pressure_gradient(positions, goals)
-            
+
             # === Step 3: Combine advection and pressure ===
-            # Reduce pressure in "recovery phase" (beyond base horizon) to help stragglers
-            # This lets agents who were pushed off course recover and reach their goals
-            if t < self.horizon:
-                effective_lambda = self.pressure_lambda
-            else:
-                # Linear decay from 100% to 30% during recovery phase
-                recovery_progress = (t - self.horizon) / (max_horizon - self.horizon)
-                effective_lambda = self.pressure_lambda * (1.0 - 0.7 * recovery_progress)
+            # v = v_adv + λ * f_rep (dynamic mass already applied in pressure)
+            v_new = v_advection + self.pressure_lambda * pressure_force
             
-            v_new = v_advection + effective_lambda * pressure_force
-            
-            # === Step 5: Velocity smoothing (temporal coherence) ===
-            v_new = self.velocity_smoothing * velocities + (1.0 - self.velocity_smoothing) * v_new
+            # === Step 4: Make velocity obstacle-safe ===
+            # CRITICAL: Before applying velocity, ensure it won't push agent into obstacles
+            v_new = self._project_velocity_away_from_obstacles(positions, v_new)
             
             # Clamp to max velocity
             v_norms = torch.norm(v_new, dim=1, keepdim=True).clamp_min(1e-6)
@@ -287,9 +300,13 @@ class GLIDEPlanner:
             velocities = v_new
             new_positions = positions + velocities * self.dt
             
-            # === Step 6: Hard collision safety net ===
+            # === Step 6: Hard collision safety net (inter-agent) ===
             new_positions = self._enforce_minimum_separation(positions, new_positions, at_goal_mask)
-            
+
+            # === Step 7: Hard collision safety net (obstacles) ===
+            # If velocity was properly made safe in Step 4, this rarely triggers
+            new_positions = self._reject_obstacle_collisions(positions, new_positions)
+
             # Clamp positions at goal
             new_positions[at_goal_mask] = goals[at_goal_mask]
             
@@ -370,8 +387,20 @@ class GLIDEPlanner:
                     best_idx = out.trajs_final_free_idxs[0].item()
                 print(f"  Agent {i}: {len(out.trajs_final_free_idxs)} collision-free trajectories")
             else:
-                best_idx = out.idx_best_traj if hasattr(out, 'idx_best_traj') and out.idx_best_traj is not None else 0
-                print(f"  {YELLOW}Agent {i}: No collision-free trajectories!{RESET}")
+                # CRITICAL: No collision-free trajectories found!
+                # Picking a colliding trajectory would cause agents to pass through obstacles.
+                # Better to fail explicitly than silently use unsafe path.
+                raise ValueError(
+                    f"Agent {i}: No collision-free trajectories found!\n"
+                    f"Cannot generate safe rails. Possible causes:\n"
+                    f"  - Obstacles blocking path between start and goal\n"
+                    f"  - Flow Matching model guidance weights too weak\n"
+                    f"  - Start/goal too close to obstacles\n"
+                    f"Suggestions:\n"
+                    f"  - Increase guidance weights in mmf_params.py\n"
+                    f"  - Check start/goal positions are valid\n"
+                    f"  - Verify obstacle configuration"
+                )
             
             traj = out.trajs_final[best_idx].squeeze(0)  # [H, 4]
             pos = self.reference_robot.get_position(traj)  # [H, 2]
@@ -387,67 +416,65 @@ class GLIDEPlanner:
         self._rails_pos_nh2 = torch.stack(rails_pos_l, dim=0)  # [N, H, 2]
         self._rails_vel_nh2 = torch.stack(rails_vel_l, dim=0)  # [N, H, 2]
         
-        # Verify rails go from start to goal
+        # Verify rails go from start to goal - PER AGENT
         rail_start = self._rails_pos_nh2[:, 0, :]  # [N, 2]
         rail_end = self._rails_pos_nh2[:, -1, :]  # [N, 2]
         starts = torch.stack(self.start_state_pos_l)
         goals_tensor = torch.stack(self.goal_state_pos_l)
         
-        start_err = torch.norm(rail_start - starts, dim=1).mean().item()
-        goal_err = torch.norm(rail_end - goals_tensor, dim=1).mean().item()
-        print(f"  Rail verification: start_err={start_err:.4f}, goal_err={goal_err:.4f}")
+        start_errs = torch.norm(rail_start - starts, dim=1)
+        goal_errs = torch.norm(rail_end - goals_tensor, dim=1)
+        
+        print(f"  Rail verification (per agent):")
+        for i in range(self.num_agents):
+            status = "OK" if goal_errs[i] < 0.1 else "WARNING - rail doesn't reach goal!"
+            print(f"    Agent {i}: start_err={start_errs[i]:.4f}, goal_err={goal_errs[i]:.4f} {status}")
+        
+        # Check for problematic rails
+        bad_rails = goal_errs > 0.1
+        if bad_rails.any():
+            print(f"  {YELLOW}WARNING: {bad_rails.sum().item()} agents have rails that don't reach goal!{RESET}")
 
     def _get_advection_velocity(self, positions: torch.Tensor, goals: torch.Tensor,
                                  progress_idx: torch.Tensor, t: int) -> torch.Tensor:
         """
-        Get advection velocity using HYBRID tracking:
-        - Primarily TIME-BASED (follow the schedule)
-        - With CATCH-UP when significantly off-course
+        Get advection velocity - SIMPLE TIME-BASED rail tracking.
         
-        This prevents the swirling behavior caused by pure position-based tracking.
+        Key insight: Use TIME as the progress indicator, not position.
+        Always target the END of the rail (which is at the goal and obstacle-free).
         """
         N = self.num_agents
         n_ids = torch.arange(N, device=positions.device)
         
-        # PRIMARY: Time-based target (where agent SHOULD be)
-        time_idx = min(t + self.lookahead_steps, self.horizon - 1)
-        time_target = self._rails_pos_nh2[n_ids, time_idx]  # [N, 2]
+        # Target: always the END of the rail (last point = goal position)
+        # This ensures we follow the obstacle-free path to the goal
+        # In normal mode: target further ahead as time progresses
+        # In recovery mode: still target end of rail
+        target_idx = min(t + self.lookahead_steps, self.horizon - 1)
         
-        # SECONDARY: Find closest point on rail (for catch-up)
-        diff_to_rail = positions.unsqueeze(1) - self._rails_pos_nh2  # [N, H, 2]
-        dist_to_rail = torch.norm(diff_to_rail, dim=2)  # [N, H]
-        closest_idx = torch.argmin(dist_to_rail, dim=1)  # [N]
-        min_dist_to_rail = dist_to_rail[n_ids, closest_idx]  # [N]
+        # KEY: Always use rail endpoint as the ultimate target
+        # The rail's last point IS the goal (verified in _compute_fm_rails)
+        # This ensures obstacle-free path even in recovery
+        rail_end = self._rails_pos_nh2[:, -1, :]  # [N, 2] - rail endpoints
         
-        # If agent is far from rail, use position-based catch-up
-        # Otherwise, use time-based tracking
-        off_course_threshold = self.collision_radius * 2.0
-        off_course = min_dist_to_rail > off_course_threshold
-        
-        # For off-course agents: target point ahead on closest rail segment
-        catch_up_idx = torch.clamp(closest_idx + self.lookahead_steps, max=self.horizon - 1)
-        catch_up_target = self._rails_pos_nh2[n_ids, catch_up_idx]
-        
-        # Blend: use catch-up target for off-course agents, time target otherwise
-        target_pos = torch.where(off_course.unsqueeze(-1), catch_up_target, time_target)
-        
-        # Near end of horizon, target goal directly
-        end_mask = (time_idx >= self.horizon - 3)
-        if end_mask:
-            target_pos = goals
+        # Blend: use intermediate target early, rail end (=goal) later
+        if target_idx < self.horizon - 5:
+            target_pos = self._rails_pos_nh2[n_ids, target_idx]
+        else:
+            # Near end or in recovery: target the rail endpoint directly
+            target_pos = rail_end
         
         # Compute velocity toward target
         to_target = target_pos - positions
         dist = torch.norm(to_target, dim=1, keepdim=True).clamp_min(1e-6)
         
-        # Strong proportional control toward target
+        # Proportional control: faster when far, slower when close
         desired_speed = torch.clamp(dist.squeeze() / self.dt, max=self.max_velocity)
         v_advection = (to_target / dist) * desired_speed.unsqueeze(-1)
         
-        # Reduce speed only when VERY close to goal
-        goal_dist = torch.norm(goals - positions, dim=1, keepdim=True)
-        speed_scale = torch.clamp(goal_dist / self.robot_radius, 0.2, 1.0)
-        v_advection = v_advection * speed_scale
+        # Reduce speed when very close to target (smooth arrival)
+        speed_scale = torch.clamp(dist.squeeze() / self.robot_radius, 0.2, 1.0)
+        v_advection = v_advection * speed_scale.unsqueeze(-1)
         
         return v_advection
 
@@ -456,12 +483,11 @@ class GLIDEPlanner:
 
     def _compute_dynamic_mass(self, positions: torch.Tensor, goals: torch.Tensor) -> torch.Tensor:
         """
-        Compute dynamic mass for each agent based on distance to goal.
+        Compute dynamic mass for each agent based on:
+        1. Distance to goal (closer = heavier = priority)
+        2. Proximity to obstacles (closer = heavier = stay on rail)
         
-        - Closer to goal = heavier = harder to push aside
-        - Farther from goal = lighter = easier to push aside
-        
-        This naturally creates priority without explicit priority logic.
+        This creates natural priority AND prevents agents from being pushed into obstacles.
         """
         dist_to_goal = torch.norm(positions - goals, dim=1)  # [N]
         
@@ -469,28 +495,295 @@ class GLIDEPlanner:
         max_dist = dist_to_goal.max() + 1e-6
         normalized_dist = dist_to_goal / max_dist
         
-        # Mass: high when close to goal, low when far
-        # mass = mass_max - (mass_max - mass_min) * normalized_dist
-        mass = self.mass_max - (self.mass_max - self.mass_min) * normalized_dist
+        # Base mass from goal distance
+        base_mass = self.mass_max - (self.mass_max - self.mass_min) * normalized_dist
+        
+        # Boost mass when near obstacles (so agents resist being pushed into corners)
+        obstacle_proximity = self._compute_obstacle_proximity(positions)  # [N], 0=far, 1=close
+        
+        # Mass boost: up to 5x when very close to obstacles (strong resistance)
+        obstacle_boost = 1.0 + 4.0 * obstacle_proximity  # 1.0 to 5.0
+        
+        mass = base_mass * obstacle_boost
         
         return mass
-    
-    def _compute_pressure_gradient(self, positions: torch.Tensor, 
+
+    def _compute_sdf_gradient(self, env, pos: torch.Tensor, eps: float = 0.01) -> torch.Tensor:
+        """Compute numerical gradient of SDF at a position."""
+        pos_dx_plus = pos.clone()
+        pos_dx_plus[0] += eps
+        pos_dx_minus = pos.clone()
+        pos_dx_minus[0] -= eps
+        pos_dy_plus = pos.clone()
+        pos_dy_plus[1] += eps
+        pos_dy_minus = pos.clone()
+        pos_dy_minus[1] -= eps
+        
+        sdf_dx_plus = env.compute_sdf(pos_dx_plus.unsqueeze(0).unsqueeze(0))[0, 0]
+        sdf_dx_minus = env.compute_sdf(pos_dx_minus.unsqueeze(0).unsqueeze(0))[0, 0]
+        sdf_dy_plus = env.compute_sdf(pos_dy_plus.unsqueeze(0).unsqueeze(0))[0, 0]
+        sdf_dy_minus = env.compute_sdf(pos_dy_minus.unsqueeze(0).unsqueeze(0))[0, 0]
+        
+        grad_x = (sdf_dx_plus - sdf_dx_minus) / (2 * eps)
+        grad_y = (sdf_dy_plus - sdf_dy_minus) / (2 * eps)
+        return torch.tensor([grad_x, grad_y], **self.tensor_args)
+
+    def _compute_obstacle_proximity(self, positions: torch.Tensor) -> torch.Tensor:
+        """
+        Compute how close each agent is to obstacles (0 = far, 1 = very close).
+        
+        Used to reduce inter-agent pressure when near obstacles so agents
+        stay on their collision-free FM rails instead of getting pushed around.
+        """
+        N = positions.shape[0]
+        proximity = torch.zeros(N, **self.tensor_args)
+        
+        try:
+            task = self.low_level_planner_l[0].task
+            env = task.env
+            
+            has_obstacles = (hasattr(env, 'obj_fixed_list') and 
+                           env.obj_fixed_list is not None and 
+                           len(env.obj_fixed_list) > 0)
+            
+            if not has_obstacles or not hasattr(env, 'compute_sdf'):
+                return proximity
+            
+            # Distance at which we start reducing pressure
+            safe_dist = self.robot_radius * 3.0
+            
+            for i in range(N):
+                sdf_val = env.compute_sdf(positions[i].unsqueeze(0).unsqueeze(0))[0, 0].item()
+                
+                if sdf_val < safe_dist:
+                    # 0 at safe_dist, 1 at robot_radius
+                    proximity[i] = max(0.0, min(1.0, (safe_dist - sdf_val) / (safe_dist - self.robot_radius)))
+                        
+        except Exception as e:
+            pass  # Fail silently, return zeros
+        
+        return proximity
+
+    def _project_velocity_away_from_obstacles(self, positions: torch.Tensor, 
+                                               velocities: torch.Tensor) -> torch.Tensor:
+        """
+        Adjust velocities near obstacles to prevent collision.
+        
+        Simple approach: only intervene when VERY close (about to collide).
+        Otherwise, trust the FM rails which are already collision-free.
+        """
+        N = positions.shape[0]
+        v_modified = velocities.clone()
+        
+        try:
+            task = self.low_level_planner_l[0].task
+            env = task.env
+            
+            has_obstacles = (hasattr(env, 'obj_fixed_list') and 
+                           env.obj_fixed_list is not None and 
+                           len(env.obj_fixed_list) > 0)
+            
+            if not has_obstacles or not hasattr(env, 'compute_sdf'):
+                return v_modified
+            
+            # Only intervene when VERY close (1.5x robot radius)
+            danger_dist = self.robot_radius * 1.5
+            
+            for i in range(N):
+                pos = positions[i]
+                vel = velocities[i]
+                vel_norm = torch.norm(vel)
+                
+                if vel_norm < 1e-6:
+                    continue
+                    
+                sdf_val = env.compute_sdf(pos.unsqueeze(0).unsqueeze(0))[0, 0].item()
+                
+                # Only intervene when very close to obstacle
+                if sdf_val < danger_dist:
+                    grad = self._compute_sdf_gradient(env, pos)
+                    grad_norm = torch.norm(grad)
+                    
+                    if grad_norm < 1e-6:
+                        continue
+                    
+                    normal = grad / grad_norm
+                    vel_dir = vel / vel_norm
+                    dot = torch.dot(vel_dir, normal)
+                    
+                    # Only modify if heading toward obstacle
+                    if dot < 0:
+                        # Remove component toward obstacle
+                        v_tangent = vel - dot * vel_norm * normal
+                        
+                        # Strong blend when very close
+                        blend = (danger_dist - sdf_val) / danger_dist
+                        v_modified[i] = (1.0 - blend) * vel + blend * v_tangent
+                        
+        except Exception as e:
+            pass
+        
+        return v_modified
+
+    def _reject_obstacle_collisions_with_flag(self, old_positions: torch.Tensor,
+                                              new_positions: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """
+        Hard constraint: reject position updates that would result in obstacle collision.
+        Returns both safe positions AND a mask of which agents were rejected.
+        """
+        safe_positions, was_rejected = self._reject_obstacle_collisions_impl(old_positions, new_positions, return_flag=True)
+        return safe_positions, was_rejected
+
+    def _reject_obstacle_collisions(self, old_positions: torch.Tensor,
+                                     new_positions: torch.Tensor) -> torch.Tensor:
+        """
+        Hard constraint: reject position updates that would result in obstacle collision.
+
+        Uses the SAME collision checking method as Flow Matching's get_trajs_collision_and_free():
+        - Uses task.compute_collision() with robot.radius margin
+        - Validates both the new position AND the path segment to it
+
+        If collision detected:
+        1. First, try to find an alternative safe position (slide along obstacle)
+        2. If no safe alternative, keep old position
+
+        Args:
+            old_positions: Previous agent positions [N, 2]
+            new_positions: Proposed new agent positions [N, 2]
+
+        Returns:
+            safe_positions: Positions with obstacle collisions rejected [N, 2]
+        """
+        return self._reject_obstacle_collisions_impl(old_positions, new_positions, return_flag=False)
+
+    def _reject_obstacle_collisions_impl(self, old_positions: torch.Tensor,
+                                          new_positions: torch.Tensor,
+                                          return_flag: bool = False):
+        """Implementation of obstacle collision rejection."""
+        N = new_positions.shape[0]
+        safe_positions = new_positions.clone()
+        was_rejected = torch.zeros(N, dtype=torch.bool, device=new_positions.device)
+
+        try:
+            task = self.low_level_planner_l[0].task
+            env = task.env
+            robot = self.reference_robot
+
+            # Check if environment has obstacles (obj_fixed_list, NOT obj_list!)
+            has_obstacles = (hasattr(env, 'obj_fixed_list') and 
+                           env.obj_fixed_list is not None and 
+                           len(env.obj_fixed_list) > 0)
+
+            if not has_obstacles:
+                if return_flag:
+                    return safe_positions, was_rejected
+                return safe_positions
+
+            # Debug: print on first call
+            if not hasattr(self, '_obstacle_check_initialized'):
+                print(f"{CYAN}Obstacle collision checking ACTIVE: {len(env.obj_fixed_list)} obstacle groups{RESET}")
+                self._obstacle_check_initialized = True
+
+            # Use full robot radius as margin - SAME AS FM (see tasks.py line 252-253)
+            margin = robot.radius if hasattr(robot, 'radius') and robot.radius else 0.05
+
+            # Track rejections
+            num_rejections = 0
+
+            for i in range(N):
+                new_pos = new_positions[i]
+                old_pos = old_positions[i]
+                
+                # Check new position for collision using task.compute_collision (SAME AS FM)
+                is_collision = task.compute_collision(new_pos.unsqueeze(0), margin=margin)[0]
+                
+                if not is_collision:
+                    # Also check the path segment (FM does this in get_trajs_collision_and_free)
+                    path_segment = torch.stack([old_pos, new_pos]).unsqueeze(0)
+                    path_interp = interpolate_traj_via_points(path_segment, num_interpolation=3)
+                    path_collisions = task.compute_collision(path_interp[0], margin=margin)
+                    is_collision = path_collisions.any().item()
+
+                if is_collision:
+                    num_rejections += 1
+                    was_rejected[i] = True
+                    
+                    # Try to find safe alternative using SDF gradient (sliding along obstacle)
+                    if hasattr(env, 'compute_sdf'):
+                        sdf_grad = self._compute_sdf_gradient(env, old_pos)
+                        grad_norm = torch.norm(sdf_grad)
+                        
+                        if grad_norm > 1e-6:
+                            # SDF gradient points away from obstacles
+                            away_dir = sdf_grad / grad_norm
+                            
+                            # Original move direction and magnitude
+                            move_vec = new_pos - old_pos
+                            move_dist = torch.norm(move_vec)
+                            
+                            if move_dist > 1e-6:
+                                move_dir = move_vec / move_dist
+                                
+                                # Perpendicular to obstacle normal (slide direction)
+                                perp1 = torch.tensor([-away_dir[1].item(), away_dir[0].item()], **self.tensor_args)
+                                perp2 = -perp1
+                                
+                                # Choose perpendicular aligned with original move
+                                dot1 = torch.dot(move_dir, perp1)
+                                dot2 = torch.dot(move_dir, perp2)
+                                slide_dir = perp1 if dot1 > dot2 else perp2
+                                
+                                # Try sliding position
+                                slide_pos = old_pos + slide_dir * move_dist * 0.8
+                                
+                                # Verify slide position is safe
+                                is_slide_collision = task.compute_collision(
+                                    slide_pos.unsqueeze(0), margin=margin)[0]
+                                
+                                if not is_slide_collision:
+                                    safe_positions[i] = slide_pos
+                                    was_rejected[i] = False  # Sliding worked
+                                    continue
+                    
+                    # Fallback: stay at old position
+                    safe_positions[i] = old_pos
+
+            # Stats
+            if not hasattr(self, '_total_rejections'):
+                self._total_rejections = 0
+                self._rejection_check_count = 0
+            self._total_rejections += num_rejections
+            self._rejection_check_count += 1
+
+            if self._rejection_check_count % 50 == 0:
+                avg = self._total_rejections / self._rejection_check_count
+                print(f"{YELLOW}Obstacle rejections: {self._total_rejections} total ({avg:.2f}/step avg){RESET}")
+
+        except Exception as e:
+            if not hasattr(self, '_collision_check_error_printed'):
+                print(f"{YELLOW}Warning: Obstacle collision check failed: {e}{RESET}")
+                import traceback
+                traceback.print_exc()
+                self._collision_check_error_printed = True
+
+        if return_flag:
+            return safe_positions, was_rejected
+        return safe_positions
+
+    def _compute_pressure_gradient(self, positions: torch.Tensor,
                                     goals: torch.Tensor) -> torch.Tensor:
         """
-        Mass-based pairwise repulsion (with optional rotation bias for ablations).
+        Mass-based pairwise repulsion.
         
-        KEY INNOVATION: DYNAMIC MASS based on distance to goal.
-        - Closer to goal = heavier = harder to push aside
-        - Farther from goal = lighter = easier to push aside
+        DYNAMIC MASS based on distance to goal:
+        - Closer to goal = heavier = harder to push aside (priority)
+        - Farther from goal = lighter = easier to push aside (yields)
         
         Physics: F = m × a  →  a = F / m
-        - Heavy agent: small acceleration (stays on course)
-        - Light agent: large acceleration (gets pushed aside)
         """
         N = self.num_agents
         
-        # === DYNAMIC MASS based on distance to goal ===
+        # Dynamic mass: agents near goal are heavier
         mass = self._compute_dynamic_mass(positions, goals)  # [N]
         
         # Pairwise vectors and distances
@@ -500,9 +793,6 @@ class GLIDEPlanner:
         # Normalized direction (from j to i = push i away from j)
         r_safe = r.clamp_min(1e-6)
         direction = diff / r_safe.unsqueeze(-1)  # [N, N, 2]
-        
-        # Perpendicular direction (counterclockwise rotation) - only used if rotation_bias > 0
-        perp_direction = torch.stack([-direction[:, :, 1], direction[:, :, 0]], dim=-1)
         
         # Activation radius - start repelling early for smooth avoidance
         activation_radius = self.collision_radius * 3.0
@@ -514,25 +804,14 @@ class GLIDEPlanner:
         # Zero out self-interaction
         force_magnitude.fill_diagonal_(0.0)
         
-        # === MASS-BASED FORCE SCALING ===
-        # F = m × a  →  a = F / m
-        # Acceleration (force response) is inversely proportional to mass
-        # Heavy agents (close to goal) get pushed less
-        # Light agents (far from goal) get pushed more
-        mass_factor = 1.0 / mass.unsqueeze(1)  # [N, 1] - inverse mass for each agent
+        # MASS-BASED SCALING: a = F / m
+        # Heavy agents (near goal) → small 1/mass → less pushed
+        # Light agents (far from goal) → large 1/mass → more pushed
+        mass_factor = 1.0 / mass  # [N]
+        force_magnitude = force_magnitude * mass_factor.unsqueeze(1)  # Scale by receiver's mass
         
-        # Scale force by inverse mass (heavier = less acceleration)
-        force_magnitude = force_magnitude * mass_factor.squeeze()
-        
-        # Radial force (push directly away)
-        radial_force = (force_magnitude.unsqueeze(-1) * direction).sum(dim=1)
-        
-        # Tangential force (small rotation to break symmetry)
-        effective_rotation = self.rotation_bias * 0.5
-        tangent_force = (force_magnitude.unsqueeze(-1) * perp_direction).sum(dim=1)
-        
-        # Combine radial + tangential
-        pressure_force = (1.0 - effective_rotation) * radial_force + effective_rotation * tangent_force
+        # Sum forces from all neighbors
+        pressure_force = (force_magnitude.unsqueeze(-1) * direction).sum(dim=1)
         
         return pressure_force
 
@@ -601,21 +880,26 @@ class GLIDEPlanner:
     def _count_collisions(self, paths_l: List[torch.Tensor]) -> int:
         """
         Count number of collisions in trajectories.
-        
+
+        Counts BOTH:
+        1. Inter-agent collisions (robot-robot)
+        2. Obstacle collisions (robot-obstacle)
+
         Uses MMD's collision check threshold: 2.1 × robot_radius
         (NOT vertex_constraint_radius which is 2.4 × robot_radius used for planning)
-        
+
         This matches check_rr_collisions in robot_planar_disk.py:
             margin = 2.1 * self.radius
         """
         num_collisions = 0
-        
+
         # MMD collision threshold: 2.1 × radius (looser than planning constraint)
         collision_threshold = 2.1 * self.robot_radius  # 0.105m vs 0.12m planning
-        
+
         # Get actual trajectory length (may be extended beyond base horizon)
         traj_len = paths_l[0].shape[0] if paths_l else 0
 
+        # Count inter-agent collisions
         for t in range(traj_len):
             positions_t = torch.stack([path[t, :2] for path in paths_l])
             diff = positions_t.unsqueeze(1) - positions_t.unsqueeze(0)
@@ -623,7 +907,126 @@ class GLIDEPlanner:
             collisions = (dist < collision_threshold) & (dist > 1e-6)
             num_collisions += torch.sum(collisions).item() // 2
 
+        # Count obstacle collisions (using same method as FM)
+        try:
+            task = self.low_level_planner_l[0].task
+            robot = self.reference_robot
+
+            # Check if environment has obstacles (obj_fixed_list, NOT obj_list!)
+            if hasattr(task, 'env'):
+                has_obstacles = (hasattr(task.env, 'obj_fixed_list') and
+                                task.env.obj_fixed_list is not None and
+                                len(task.env.obj_fixed_list) > 0)
+
+                if has_obstacles:
+                    # Get robot radius margin - SAME AS FM (full robot radius)
+                    margin = 0.0
+                    if hasattr(robot, 'radius') and robot.radius is not None:
+                        margin = robot.radius  # Full radius, same as FM
+
+                    # Check each agent's trajectory
+                    for agent_id, path in enumerate(paths_l):
+                        # path shape: [traj_len, 4] where [:, :2] is position
+                        positions = path[:, :2]  # [traj_len, 2]
+
+                        # Check collisions using task.compute_collision (same as FM)
+                        obstacle_collisions = task.compute_collision(positions, margin=margin)  # [traj_len]
+                        num_obstacle_collisions = int(obstacle_collisions.sum().item())
+
+                        if num_obstacle_collisions > 0:
+                            print(f"{YELLOW}Agent {agent_id}: {num_obstacle_collisions} obstacle collisions detected!{RESET}")
+
+                        num_collisions += num_obstacle_collisions
+        except Exception as e:
+            print(f"{YELLOW}Warning: Could not check obstacle collisions: {e}{RESET}")
+
         return num_collisions
+
+    def render_paper_figure(self, positions: torch.Tensor, goals: torch.Tensor,
+                             timestep: int, stage: str, output_dir: str,
+                             show_rails: bool = True, show_velocities: bool = False,
+                             title: str = None):
+        """
+        Render a single frame for paper illustration.
+        
+        Args:
+            positions: [N, 2] current agent positions
+            goals: [N, 2] goal positions
+            timestep: Current timestep (for filename)
+            stage: "rails" or "coord" (for filename)
+            output_dir: Directory to save the figure
+            show_rails: Whether to show FM rails
+            show_velocities: Whether to show velocity arrows
+            title: Optional title for the figure
+        """
+        import matplotlib.patches as patches
+        
+        os.makedirs(output_dir, exist_ok=True)
+        
+        fig, ax = plt.subplots(1, 1, figsize=(8, 8))
+        
+        # Draw environment (obstacles)
+        planner_visualizer = PlanningVisualizer(task=self.reference_task)
+        planner_visualizer.render_robot_trajectories(
+            fig=fig, ax=ax,
+            trajs=torch.zeros(1, 1, 4, **self.tensor_args),  # Dummy on correct device
+            start_state=self.start_state_pos_l[0],
+            goal_state=self.goal_state_pos_l[0],
+            colors=[[0, 0, 0, 0]],  # Transparent
+            show_robot_in_image=False
+        )
+        
+        # Draw FM rails (faded)
+        if show_rails and self._rails_pos_nh2 is not None:
+            for i in range(self.num_agents):
+                rail = self._rails_pos_nh2[i].cpu().numpy()  # [H, 2]
+                color = self.agent_color_l[i]
+                ax.plot(rail[:, 0], rail[:, 1], '-', color=color, alpha=0.3, linewidth=1.5,
+                        label=f'Rail {i}' if i == 0 else None)
+        
+        # Draw start positions (squares)
+        starts = torch.stack(self.start_state_pos_l).cpu().numpy()
+        for i in range(self.num_agents):
+            color = self.agent_color_l[i]
+            ax.scatter(starts[i, 0], starts[i, 1], marker='s', s=100, 
+                      color=color, edgecolor='black', linewidth=1, zorder=5)
+        
+        # Draw goal positions (stars)
+        goals_np = goals.cpu().numpy()
+        for i in range(self.num_agents):
+            color = self.agent_color_l[i]
+            ax.scatter(goals_np[i, 0], goals_np[i, 1], marker='*', s=200,
+                      color=color, edgecolor='black', linewidth=1, zorder=5)
+        
+        # Draw current positions (circles with robot radius)
+        positions_np = positions.cpu().numpy()
+        for i in range(self.num_agents):
+            color = self.agent_color_l[i]
+            circle = patches.Circle(positions_np[i], self.robot_radius, 
+                                    fill=True, facecolor=color, edgecolor='black',
+                                    linewidth=1.5, alpha=0.9, zorder=10)
+            ax.add_patch(circle)
+            # Agent number label
+            ax.text(positions_np[i, 0], positions_np[i, 1], str(i), 
+                   ha='center', va='center', fontsize=8, fontweight='bold',
+                   color='white', zorder=11)
+        
+        # Title
+        if title:
+            ax.set_title(title, fontsize=14, fontweight='bold')
+        
+        ax.set_aspect('equal')
+        ax.axis('off')
+        
+        # Save
+        filename = f"{stage}_t{timestep:03d}.png"
+        filepath = os.path.join(output_dir, filename)
+        plt.savefig(filepath, dpi=150, bbox_inches='tight', pad_inches=0.1,
+                   facecolor='white', edgecolor='none')
+        plt.close(fig)
+        print(f"  Saved: {filename}")
+        
+        return filepath
 
     def render_paths(self, paths_l: List[torch.Tensor], constraints_l=None,
                      animation_duration: float = 10.0, output_fpath=None, n_frames=None,
