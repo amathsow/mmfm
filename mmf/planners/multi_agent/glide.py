@@ -438,31 +438,27 @@ class GLIDEPlanner:
     def _get_advection_velocity(self, positions: torch.Tensor, goals: torch.Tensor,
                                  progress_idx: torch.Tensor, t: int) -> torch.Tensor:
         """
-        Get advection velocity - SIMPLE TIME-BASED rail tracking.
+        Get advection velocity - POSITION-BASED rail tracking.
         
-        Key insight: Use TIME as the progress indicator, not position.
-        Always target the END of the rail (which is at the goal and obstacle-free).
+        Key insight: Find closest point on rail AHEAD of current position,
+        then target that point. This ensures agent follows obstacle-free rail.
         """
         N = self.num_agents
         n_ids = torch.arange(N, device=positions.device)
         
-        # Target: always the END of the rail (last point = goal position)
-        # This ensures we follow the obstacle-free path to the goal
-        # In normal mode: target further ahead as time progresses
-        # In recovery mode: still target end of rail
-        target_idx = min(t + self.lookahead_steps, self.horizon - 1)
+        # Find closest point on rail for each agent
+        diff_to_rail = positions.unsqueeze(1) - self._rails_pos_nh2  # [N, H, 2]
+        dist_to_rail = torch.norm(diff_to_rail, dim=2)  # [N, H]
+        closest_idx = torch.argmin(dist_to_rail, dim=1)  # [N]
         
-        # KEY: Always use rail endpoint as the ultimate target
-        # The rail's last point IS the goal (verified in _compute_fm_rails)
-        # This ensures obstacle-free path even in recovery
-        rail_end = self._rails_pos_nh2[:, -1, :]  # [N, 2] - rail endpoints
+        # Target: point AHEAD on rail (toward goal)
+        # Use lookahead to stay ahead of current position
+        target_idx = torch.clamp(closest_idx + self.lookahead_steps, max=self.horizon - 1)
+        target_pos = self._rails_pos_nh2[n_ids, target_idx]  # [N, 2]
         
-        # Blend: use intermediate target early, rail end (=goal) later
-        if target_idx < self.horizon - 5:
-            target_pos = self._rails_pos_nh2[n_ids, target_idx]
-        else:
-            # Near end or in recovery: target the rail endpoint directly
-            target_pos = rail_end
+        # If very close to end of rail, target goal directly
+        near_end = target_idx >= self.horizon - 3
+        target_pos = torch.where(near_end.unsqueeze(-1), goals, target_pos)
         
         # Compute velocity toward target
         to_target = target_pos - positions
@@ -472,9 +468,10 @@ class GLIDEPlanner:
         desired_speed = torch.clamp(dist.squeeze() / self.dt, max=self.max_velocity)
         v_advection = (to_target / dist) * desired_speed.unsqueeze(-1)
         
-        # Reduce speed when very close to target (smooth arrival)
-        speed_scale = torch.clamp(dist.squeeze() / self.robot_radius, 0.2, 1.0)
-        v_advection = v_advection * speed_scale.unsqueeze(-1)
+        # Reduce speed when very close to goal (smooth arrival)
+        goal_dist = torch.norm(goals - positions, dim=1, keepdim=True)
+        speed_scale = torch.clamp(goal_dist / self.robot_radius, 0.2, 1.0)
+        v_advection = v_advection * speed_scale
         
         return v_advection
 

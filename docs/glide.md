@@ -2,7 +2,6 @@
 
 ## A Two-Stage Approach to Multi-Agent Motion Planning
 
-
 ---
 
 ## 1. Overview
@@ -28,7 +27,7 @@ GLIDE (**G**enerative **L**earned **I**nertial **D**ecoupled **E**xecution) is a
 
 ---
 
-## 1.5 Stage 1: Flow Matching Rail Generation
+## 2. Stage 1: Flow Matching Rail Generation
 
 ### Training: Conditional Flow Matching with OT Loss
 
@@ -48,39 +47,6 @@ $$u_s = \frac{d\tau_s}{ds} = \tau_1 - \tau_0$$
 **Training Loss (MSE regression):**
 $$\mathcal{L}_{\text{CFM-OT}}(\theta) = \mathbb{E}_{s, \tau_0, \tau_1} \left[ \| v_\theta(s, \tau_s; \mathbf{c}) - u_s \|^2 \right]$$
 
-Where $\mathbf{c}$ contains:
-- Environment context (obstacle SDF)
-- Start/goal boundary conditions
-
-### Inference: ODE Integration with Guidance
-
-**ODE Solver Options:**
-| Solver | Speed | Accuracy | Used When |
-|--------|-------|----------|-----------|
-| Euler | Fast | Low | Quick prototyping |
-| RK4 | Medium | Medium | Default |
-| RKF45 | Slow | High | High quality |
-
-**Sampling ODE:**
-$$\frac{d\tau(s)}{ds} = v_\theta(s, \tau(s); \mathbf{c}), \quad \tau(0) \sim \mathcal{N}(0, I)$$
-
-**Hard Boundary Constraints:** Re-applied after each solver step:
-- $\tau[0] = \mathbf{s}_{\text{start}}$ (start state)
-- $\tau[H-1] = \mathbf{s}_{\text{goal}}$ (goal state)
-
-### Gradient-Based Guidance
-
-During the later portion of flow time, we apply **iterative guidance** to improve trajectory quality:
-
-$$\tau \leftarrow \tau - \eta \nabla_\tau \mathcal{J}(\tau)$$
-
-Repeated for $n_{\text{guide}}$ steps after each ODE update.
-
-**Composite Cost $\mathcal{J}(\tau)$:**
-- `weight_grad_cost_collision` — Obstacle clearance
-- `weight_grad_cost_smoothness` — Acceleration penalty
-- `weight_grad_cost_constraints` — Hard constraint violations
-
 ### Batch Sampling and Rail Selection
 
 For each robot $i$:
@@ -94,9 +60,9 @@ $$\bar{\tau}_i = \arg\min_{\tau \in \mathcal{T}_{i,\text{free}}} \left( \mathcal
 
 ---
 
-## 2. Stage 2: Inertial Coordination (as implemented)
+## 3. Stage 2: Inertial Coordination
 
-### 2.1 The Governing Equation (Composite Vector Field)
+### 3.1 The Governing Equation (Composite Vector Field)
 
 GLIDE uses a **composite vector field** for each agent:
 
@@ -104,277 +70,211 @@ $$\dot{x}_i = \underbrace{v^{\text{adv}}_i(x_i;\bar{\tau}_i)}_{\text{Rail Advect
 
 Where:
 - $x_i \in \mathbb{R}^2$ — Position of agent $i$
-- $v^{\text{adv}}_i$ — Rail-following velocity (hybrid time-based + catch-up)
+- $v^{\text{adv}}_i$ — Position-based rail-following velocity
 - $f^{\text{rep}}_i$ — Smooth, finite-support pairwise repulsion
-- $\lambda$ — Balance between rail tracking and collision avoidance (annealed in recovery phase)
+- $\lambda$ — Balance between rail tracking and collision avoidance
 
-### 2.1.1 Hybrid Rail Tracking
+### 3.2 Position-Based Rail Tracking
 
-The advection velocity uses a **hybrid time/nearest-point rule**:
-
-```python
-# Time-based tracking (when close to rail)
-if distance_to_rail < threshold:
-    target = rail[min(t + lookahead, H-1)]
-    
-# Nearest-point catch-up (when deflected)
-else:
-    target = find_nearest_point_on_rail(position, rail)
-    
-v_adv = clip(κ * (target - position), v_max)
-```
-
-This ensures robots can **catch up** after being pushed off course by repulsion.
-
-### 2.1.2 Extended Horizon and Recovery Annealing
-
-GLIDE uses an **extended horizon** (up to 2× base) to allow goal-reaching:
+The advection velocity uses **position-based tracking** - find closest point on rail, then target ahead:
 
 ```python
-max_horizon = int(self.horizon * 2.0)  # e.g., 64 → 128 steps
-
-for t in range(max_horizon):
-    # During recovery phase (t > base_horizon), reduce λ linearly
-    if t > self.horizon:
-        recovery_progress = (t - self.horizon) / self.horizon
-        λ_t = λ * (1.0 - 0.5 * recovery_progress)  # Decay to 50%
-    else:
-        λ_t = λ
+def _get_advection_velocity(positions, rails, goals):
+    # Find closest point on rail for each agent
+    diff_to_rail = positions.unsqueeze(1) - rails  # [N, H, 2]
+    dist_to_rail = torch.norm(diff_to_rail, dim=2)  # [N, H]
+    closest_idx = torch.argmin(dist_to_rail, dim=1)  # [N]
+    
+    # Target: point AHEAD on rail (toward goal)
+    target_idx = clamp(closest_idx + lookahead, max=horizon - 1)
+    target_pos = rails[n_ids, target_idx]  # [N, 2]
+    
+    # If near end of rail, target goal directly
+    near_end = target_idx >= horizon - 3
+    target_pos = where(near_end, goals, target_pos)
+    
+    # Proportional control toward target
+    to_target = target_pos - positions
+    v_advection = normalize(to_target) * speed
+    
+    return v_advection
 ```
 
-**Why:** In the recovery phase, agents that were pushed off-course need less repulsion to return to their rails and reach goals.
+**Why position-based?** 
+- Time-based tracking fails when agent is pushed off rail (targets unreachable points)
+- Position-based always finds the nearest reachable point on the obstacle-free rail
+- Ensures agent follows around obstacles even after being pushed off course
 
-### 2.2 Pairwise Repulsion (Pressure Surrogate)
-
-For computational efficiency and robustness, GLIDE uses **direct pairwise repulsion** (inspired by social force models):
+### 3.3 Pairwise Repulsion with Dynamic Mass
 
 $$f_i^{\text{rep}} = \sum_{j \neq i} \frac{1}{m_i}\; k \cdot \text{ReLU}\left(1 - \frac{r_{ij}}{r_{\text{act}}}\right)^\gamma \cdot \hat{r}_{ij}$$
 
 Where:
 - $r_{ij} = \|x_i - x_j\|$ — Distance between agents
-- $r_{\text{act}}$ — Activation radius (≈ $3\times$ collision radius in code)
-- $\hat{r}_{ij}$ — Unit vector from $j$ to $i$
-- $m_i$ — Dynamic mass (Section 3), scaling acceleration via $a = F/m$
+- $r_{\text{act}} = 3 \times r_{\text{collision}}$ — Activation radius
+- $m_i$ — Dynamic mass (Section 4)
 
-> Note: Earlier iterations included density $\rho$ and an equation-of-state pressure $P(\rho)$ (Tait EOS).  
-> The **current** `glide.py` does **not** compute density $\rho$ or use $\rho_0$; those were removed for clarity.
+### 3.4 Obstacle-Safe Velocity Projection
+
+Before applying velocity, project away from obstacles:
+
+```python
+def _project_velocity_away_from_obstacles(positions, velocities):
+    for i in range(N):
+        sdf_val = env.compute_sdf(positions[i])
+        
+        # Only intervene when VERY close (1.5x robot radius)
+        if sdf_val < danger_dist:
+            normal = compute_sdf_gradient(positions[i])
+            
+            # Only modify if heading toward obstacle
+            if dot(velocity, normal) < 0:
+                # Remove component toward obstacle
+                v_tangent = velocity - dot(velocity, normal) * normal
+                velocities[i] = blend(velocity, v_tangent)
+    
+    return velocities
+```
 
 ---
 
-## 3. Dynamic Mass System
+## 4. Dynamic Mass System
 
-### 3.1 The Problem with Static/Priority Approaches
+### 4.1 Mass Based on Goal Distance + Obstacle Proximity
 
-Traditional approaches have issues:
-- **Static priority**: Agent 0 always wins → lower agents starve
-- **Dynamic priority**: Explicit yield logic → discrete jumps, complexity
+$$m_i(t) = m_{\text{base}}(d_{\text{goal}}) \times m_{\text{boost}}(d_{\text{obstacle}})$$
 
-### 3.2 Dynamic Mass Based on Goal Distance
+**Base mass from goal distance:**
+$$m_{\text{base}} = m_{\max} - (m_{\max} - m_{\min}) \cdot \frac{\|x_i - g_i\|}{\max_j \|x_j - g_j\|}$$
 
-GLIDE uses **dynamic mass** - a physics-native approach where mass changes based on distance to goal:
+**Obstacle proximity boost (prevents being pushed into obstacles):**
+$$m_{\text{boost}} = 1.0 + 4.0 \times \text{proximity}$$
 
-$$m_i(t) = m_{\max} - (m_{\max} - m_{\min}) \cdot \frac{\|x_i(t) - g_i\|}{\max_j \|x_j(t) - g_j\|}$$
-
-**Rule:** The agent **closer to its goal** is **heavier** (harder to push aside).
+Where proximity ∈ [0, 1] based on SDF distance.
 
 **Parameters:**
 - $m_{\min} = 1.0$ — Mass when far from goal (light, easily pushed)
-- $m_{\max} = 3.0$ — Mass when at goal (heavy, immovable)
+- $m_{\max} = 10.0$ — Mass when at goal (heavy, 10:1 ratio)
+- Obstacle boost: up to 5× when very close to obstacles
 
-### 3.3 Mass-Based Force Response
+### 4.2 Mass-Based Force Response
 
-Using Newton's second law, the acceleration from a force depends on mass:
-
-$$F = m \cdot a \quad \Rightarrow \quad a = \frac{F}{m}$$
-
-The force on agent $i$ from all neighbors is scaled by inverse mass:
-
-$$a_i = \frac{1}{m_i} \sum_{j \neq i} F_{ij}^{\text{pressure}}$$
+Using Newton's second law:
+$$a = \frac{F}{m}$$
 
 **Effect:**
-- **Heavy agent** (close to goal): $m = 3.0 \Rightarrow a = F/3$ (small acceleration, stays on course)
-- **Light agent** (far from goal): $m = 1.0 \Rightarrow a = F/1$ (large acceleration, gets pushed aside)
+- **Heavy agent** (close to goal): $m = 10 \Rightarrow a = F/10$ (stays on course)
+- **Light agent** (far from goal): $m = 1 \Rightarrow a = F$ (gets pushed aside)
+- **Near obstacle**: up to 5× mass boost → resists being pushed into corners
 
-### 3.4 Why This Works
+### 4.3 Why This Works
 
 ```
-Time t=0:                    Time t=30:
-Agent A: 1.6m from goal      Agent A: 0.1m from goal ← HEAVY (m≈3)
-         m_A ≈ 1.5                    hard to push
-Agent B: 1.6m from goal      Agent B: 0.8m from goal ← LIGHT (m≈1.5)
-         m_B ≈ 1.5                    gets pushed aside
+Time t=0:                    Time t=50:
+Agent A: 1.6m from goal      Agent A: 0.1m from goal ← HEAVY (m≈10)
+         m_A ≈ 5                      hard to push
+Agent B: 1.6m from goal      Agent B: 0.8m from goal ← LIGHT (m≈3)
+         m_B ≈ 5                      gets pushed aside
 
 At bottleneck:               After A finishes:
 A plows through (heavy)      B becomes heaviest
 B deflects (lighter)         B reaches goal smoothly
 ```
 
-Mass **changes continuously**, creating smooth emergent priority without explicit logic.
-
-### 3.5 Advantages Over Priority System
-
-| Priority System | Dynamic Mass |
-|-----------------|--------------|
-| Discrete yield factors | Continuous mass scaling |
-| Explicit "yield more/less" logic | Natural physics: $a = F/m$ |
-| Requires threshold parameters | Only $m_{\min}$, $m_{\max}$ |
-| Can cause jitter at boundaries | Smooth transitions |
-
 ---
 
-## 3.6 Hard Separation Projection (Safety Backstop)
+## 5. Hard Safety Constraints
 
-After each position update, we apply **iterative hard projection** to enforce minimum separation:
+### 5.1 Hard Separation Projection
+
+After each position update, enforce minimum separation:
 
 ```python
-def _enforce_minimum_separation(positions, masses, collision_radius):
-    target_dist = collision_radius * 1.05  # Strict margin
-    
-    for iteration in range(5):  # 5 iterations to resolve coupled violations
-        for i in range(N):
-            for j in range(i+1, N):
-                d_ij = norm(positions[i] - positions[j])
+def _enforce_minimum_separation(positions, masses):
+    for iteration in range(5):  # 5 iterations for coupled violations
+        for i, j in pairs:
+            if distance(i, j) < collision_radius:
+                # Push apart, mass-weighted
+                overlap = collision_radius - distance
+                push_i = overlap * (1/mass[i]) / (1/mass[i] + 1/mass[j])
+                push_j = overlap * (1/mass[j]) / (1/mass[i] + 1/mass[j])
                 
-                if d_ij < target_dist:
-                    # Push apart along line of centers
-                    overlap = target_dist - d_ij
-                    direction = (positions[i] - positions[j]) / d_ij
-                    
-                    # Mass-weighted distribution (lighter agent moves more)
-                    total_mass = masses[i] + masses[j]
-                    push_i = overlap * (masses[j] / total_mass)
-                    push_j = overlap * (masses[i] / total_mass)
-                    
-                    positions[i] += push_i * direction
-                    positions[j] -= push_j * direction
+                positions[i] += push_i * direction
+                positions[j] -= push_j * direction
     
     return positions
 ```
 
-### 3.7 Collision Counting (MMD-Compatible)
+### 5.2 Obstacle Collision Rejection
 
-GLIDE uses **two collision thresholds** for consistency with MMD:
-
-| Threshold | Value | Used For |
-|-----------|-------|----------|
-| **Planning** | `2.4 × robot_radius` = 0.12m | Repulsion activation, hard projection |
-| **Evaluation** | `2.1 × robot_radius` = 0.105m | Final collision counting (looser) |
-
-This ensures fair comparison: GLIDE plans conservatively but is evaluated with the same metric as baselines.
-
----
-
-## 4. Symmetry Breaking
-
-### 4.1 The Deadlock Problem
-
-When two agents approach head-on with equal priority, pure radial repulsion can create oscillation:
-
-```
-A → ← B    →    A ← → B    →    A → ← B    (potential deadlock)
-```
-
-### 4.2 How GLIDE Breaks Symmetry (Without Rotation Bias)
-
-The current implementation uses **three deterministic mechanisms** to break symmetry:
-
-1. **Rail Scheduling**: Time-indexed waypoint targets create heterogeneous advection velocities
-2. **Hybrid Catch-up**: Nearest-point projection after deflection introduces asymmetry
-3. **Dynamic Mass**: Goal-distance-based mass creates smooth, state-dependent priority
+Hard constraint to prevent entering obstacles:
 
 ```python
-# Rotation bias is DISABLED in current implementation
-self.rotation_bias = 0.0  # Kept for ablation studies
+def _reject_obstacle_collisions(old_positions, new_positions):
+    for i in range(N):
+        if task.compute_collision(new_positions[i], margin=robot_radius):
+            # Try sliding along obstacle surface
+            slide_pos = compute_slide_position(old_positions[i], new_positions[i])
+            
+            if not collides(slide_pos):
+                new_positions[i] = slide_pos
+            else:
+                new_positions[i] = old_positions[i]  # Stay in place
+    
+    return new_positions
 ```
-
-**Why no rotation bias?** The dynamic mass system handles symmetry breaking more robustly:
-- Agents at different goal distances naturally have different masses
-- The heavier agent (closer to goal) pushes through
-- The lighter agent deflects and catches up later
-
-### 4.3 Historical Note
-
-Earlier iterations experimented with tangential forces ($\beta = 0.1$) but this caused:
-- Orbiting behavior in congested regions
-- Agents circling instead of progressing to goals
-
-The current dynamic mass approach is more robust.
 
 ---
 
-## 5. Complete Algorithm
+## 6. Complete Algorithm
 
 ```python
 def GLIDE(starts, goals, FM_planner, env):
     """
     GLIDE: Two-stage multi-robot motion planning.
-    
-    Stage 1: Generate obstacle-aware rails using Flow Matching
-    Stage 2: Execute with inertial coordination
     """
     N = len(starts)
     
     # ========== STAGE 1: Rail Generation ==========
-    # Sequential execution (parallel causes GPU contention)
     rails = []
     for i in range(N):
-        # Sample K candidates via ODE integration + guidance
-        candidates = FM_planner.sample_batch(
-            start=starts[i],
-            goal=goals[i],
-            num_samples=K,
-            solver='rkf45',           # Adaptive solver
-            n_guide=5,                # Guidance steps
-            eta=0.01                  # Guidance learning rate
-        )
-        
-        # Discard obstacle collisions, select best by cost
-        valid = [τ for τ in candidates if not collides_with_obstacles(τ, env)]
-        rail = min(valid, key=lambda τ: path_length(τ) + smoothness(τ))
+        candidates = FM_planner.sample_batch(start=starts[i], goal=goals[i])
+        valid = [τ for τ in candidates if not collides(τ, env)]
+        rail = min(valid, key=lambda τ: cost(τ))
         rails.append(rail)
     
     # ========== STAGE 2: Inertial Coordination ==========
     positions = starts.clone()
-    velocities = torch.zeros_like(positions)
-    trajectories = []
-    
-    max_horizon = int(horizon * 2.0)  # Extended for recovery
+    max_horizon = horizon * 2  # Extended for recovery
     
     for t in range(max_horizon):
-        # 2a. Compute dynamic mass (closer to goal = heavier)
-        dist_to_goal = norm(positions - goals, dim=1)
-        normalized_dist = dist_to_goal / (dist_to_goal.max() + ε)
-        mass = m_max - (m_max - m_min) * normalized_dist
+        # Step 1: Compute dynamic mass
+        mass = compute_dynamic_mass(positions, goals, obstacles)
         
-        # 2b. Get advection velocity (hybrid time/nearest-point)
-        v_advection = get_hybrid_rail_velocity(positions, rails, t)
+        # Step 2: Get advection velocity (position-based rail tracking)
+        v_adv = get_advection_velocity(positions, rails, goals)
         
-        # 2c. Compute pairwise repulsion (mass-weighted)
-        f_rep = compute_pairwise_repulsion(positions, mass, k, R_act, γ)
+        # Step 3: Compute pairwise repulsion (mass-weighted)
+        f_rep = compute_pressure(positions, mass)
         
-        # 2d. Recovery annealing (reduce λ after base horizon)
-        if t > horizon:
-            λ_t = λ * (1.0 - 0.5 * (t - horizon) / horizon)
-        else:
-            λ_t = λ
+        # Step 4: Combine
+        v_new = v_adv + λ * f_rep
         
-        # 2e. Combine and clip velocity
-        v_new = clip(v_advection + λ_t * f_rep, v_max)
+        # Step 5: Project away from obstacles
+        v_new = project_obstacle_safe(positions, v_new)
         
-        # 2f. Velocity smoothing
-        velocities = 0.9 * velocities + 0.1 * v_new
+        # Step 6: Clamp to max velocity
+        v_new = clamp(v_new, max_velocity)
         
-        # 2g. Position update
-        positions = positions + velocities * dt
+        # Step 7: Update position
+        positions = positions + v_new * dt
         
-        # 2h. Hard separation projection (5 iterations)
+        # Step 8: Hard safety constraints
         positions = enforce_minimum_separation(positions, mass)
+        positions = reject_obstacle_collisions(positions)
         
-        # 2i. Store trajectory
-        trajectories.append((positions.clone(), velocities.clone()))
-        
-        # Early termination if all at goal
-        if (dist_to_goal < goal_tolerance).all():
+        # Early termination
+        if all_at_goal(positions, goals):
             break
     
     return trajectories
@@ -382,123 +282,68 @@ def GLIDE(starts, goals, FM_planner, env):
 
 ---
 
-## 6. Hyperparameters
+## 7. Hyperparameters
 
-### Stage 1: Flow Matching Parameters
+### Core Tunable Parameters (only 3!)
 
-| Parameter | Source | Value | Description |
+| Parameter | Symbol | Value | Description |
 |-----------|--------|-------|-------------|
-| `horizon` | `params.horizon` | 64 | Trajectory waypoints |
-| `trajectory_duration` | `params.trajectory_duration` | 5.0s | Total trajectory time |
-| `dt` | `duration / horizon` | 0.078s | Time per step |
-| `n_samples` | `params.n_samples` | 8 | Batch size for rail sampling |
-| ODE solver | `rkf45` or `euler` | RKF45 | Adaptive is more accurate |
-| `n_guide` | - | 5 | Gradient guidance steps |
-| `eta` | - | 0.01 | Guidance learning rate |
+| **Stiffness** | $k$ | 10.0 | Repulsion strength |
+| **Pressure coefficient** | $\lambda$ | 0.05 | Task vs Safety balance |
+| **Mass ratio** | $m_{\max}/m_{\min}$ | 10.0 | Priority strength |
 
-### Stage 1: Guidance Cost Weights (from `mmf_params.py`)
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `weight_grad_cost_collision` | 1.0 | Obstacle avoidance |
-| `weight_grad_cost_smoothness` | 0.1 | Acceleration penalty |
-| `weight_grad_cost_constraints` | 1.0 | Boundary constraints |
-| `weight_grad_cost_soft_constraints` | 0.5 | Soft constraint violations |
-
-### Stage 2: Core Tunable Parameters (only 3!)
-
-| Parameter | Symbol | Default | Description |
-|-----------|--------|---------|-------------|
-| **Stiffness** | $k$ | 30.0 | Repulsion strength |
-| **Pressure coefficient** | $\lambda$ | 0.10 | Task vs Safety balance |
-| **Mass ratio** | $m_{\max}/m_{\min}$ | 3.0 | Priority strength |
-
-### Stage 2: Derived Parameters
+### Derived Parameters
 
 | Parameter | Source | Value |
 |-----------|--------|-------|
 | `robot_radius` | `params.robot_planar_disk_radius` | 0.05m |
 | `collision_radius` | `params.vertex_constraint_radius` | 0.12m |
 | `goal_tolerance` | `robot_radius` | 0.05m |
-| Activation radius | `collision_radius × 2.5` | 0.30m |
+| Activation radius | `collision_radius × 3.0` | 0.36m |
 | Max velocity | `2 × 1.6 / trajectory_duration` | 0.64 m/s |
 | Lookahead | `horizon // 12` | 5 steps |
 | Nonlinearity $\gamma$ | fixed | 2.5 |
-| Velocity smoothing $\alpha$ | fixed | 0.1 |
 | Extended horizon | `horizon × 2.0` | 128 steps |
-| Hard projection iterations | fixed | 5 |
+| Obstacle mass boost | fixed | up to 5× |
 
 ### Tuning Guide
 
 | Problem | Solution |
 |---------|----------|
 | Collisions | ↑ $k$ (stiffness), ↑ projection iterations |
-| Agents don't reach goals | ↓ $\lambda$, ↓ mass_ratio, ↑ extended horizon |
-| Jittery motion | ↓ $k$, ↑ velocity smoothing |
-| Deadlocks in symmetric scenes | Dynamic mass handles this automatically |
-| Heavy agents too dominant | ↓ mass_ratio (e.g., 2.0 instead of 3.0) |
+| Agents don't reach goals | ↓ $\lambda$, check rail quality |
+| Agents pushed into obstacles | ↑ obstacle mass boost |
+| Deadlocks | Dynamic mass handles automatically |
+| Oscillation near obstacles | Position-based tracking fixes this |
 
 ---
 
-## 7. Complexity Analysis
+## 8. Key Design Decisions
 
-| Aspect | Complexity | Notes |
-|--------|------------|-------|
-| FM rail generation | O(N) | Sequential (GPU contention prevents parallel speedup) |
-| Pairwise distances | O(N²) | Vectorized on GPU |
-| Mass computation | O(N) | Vector operation |
-| Total per timestep | O(N²) | Dominated by pairwise forces |
-
-### Timing Breakdown (10 agents)
-
-| Phase | Time | % |
-|-------|------|---|
-| FM rails | ~30s | 99% |
-| Inertial coordination | ~0.1s | <1% |
-| **Total** | ~30s | - |
-
-**Note:** Parallel execution causes GPU contention and is actually slower.
-Multi-GPU parallelization would require explicit device assignment per agent.
-| GPU parallelization | O(1) | Fully vectorized |
-
-For 10 agents with 64 timesteps:
-- FM rails: ~30s (99% of time)
-- Inertial coordination: ~0.1s (< 1% of time)
+1. **Position-based rail tracking**: Prevents oscillation when pushed off rail
+2. **5× obstacle mass boost**: Prevents agents from being pushed into corners
+3. **No velocity smoothing**: Faster response, FM rails are already smooth
+4. **No rotation bias**: Dynamic mass handles symmetry breaking
+5. **Obstacle-safe velocity projection**: Prevents velocity toward obstacles
+6. **Hard collision rejection with sliding**: Allows progress along obstacle surfaces
 
 ---
 
-## 8. Comparison with Other Methods
+## 9. Comparison with Other Methods
 
 | Method | Joint Training | Solver | Collisions | Scalability |
 |--------|---------------|--------|------------|-------------|
 | CBS | ❌ | ✅ A* | Hard | O(2^N) worst |
 | Prioritized Planning | ❌ | ✅ Sequential | Hard | O(N²) |
 | ORCA | ❌ | ✅ LP | Hard | O(N²) |
-| MPPI | ❌ | ❌ Sampling | Soft | O(N×K×T) |
-| **GLIDE (Ours)** | ❌ | ❌ Reactive | Soft | O(N²) |
+| **GLIDE (Ours)** | ❌ | ❌ Reactive | Soft+Hard | O(N²) |
 
 **GLIDE Advantages:**
 1. No combinatorial explosion (unlike CBS)
 2. No sequential bottleneck (unlike PP)
 3. Smooth trajectories (unlike ORCA)
-4. Deterministic (unlike MPPI)
-5. Uses pre-trained single-agent FM directly
-
----
-
-## 9. References
-
-1. **Social Force Model**  
-   Helbing, D. & Molnár, P. (1995). "Social force model for pedestrian dynamics." Physical Review E.
-
-2. **Flow Matching for Generative Modeling**  
-   Lipman, Y. et al. (2022). "Flow Matching for Generative Modeling." ICLR.
-
-3. **Prioritized Planning**  
-   Silver, D. (2005). "Cooperative Pathfinding." AIIDE.
-
-4. **Multi-Robot Motion Planning with Diffusion Models**  
-   Shaoul, Y. et al. (2025). "Multi-Robot Motion Planning with Diffusion Models." ICLR.
+4. Uses pre-trained single-agent FM directly
+5. Handles obstacles robustly
 
 ---
 
@@ -508,58 +353,16 @@ For 10 agents with 64 timesteps:
 ```
 mmf/planners/multi_agent/glide.py
 ├── GLIDEPlanner (main class)
-│   ├── __init__() - Initialize (same interface as PP/CBS)
-│   │   ├── Validate start/goal states
-│   │   ├── Set up low-level FM planners
-│   │   └── Configure hyperparameters
+│   ├── __init__() - Initialize with same interface as PP/CBS
 │   ├── plan() - Main planning loop
-│   │   ├── Stage 1: _compute_fm_rails()
-│   │   └── Stage 2: Main execution loop
 │   ├── _compute_fm_rails() - Sequential FM rail generation
-│   │   ├── Call FM planner's __call__ method
-│   │   ├── ODE integration (Euler/RK4/RKF45)
-│   │   ├── Gradient guidance
-│   │   └── Rail selection by cost
-│   ├── _compute_dynamic_mass() - Mass based on distance to goal
-│   ├── _get_advection_velocity() - Hybrid time/nearest-point tracking
+│   ├── _get_advection_velocity() - Position-based rail tracking
+│   ├── _compute_dynamic_mass() - Goal distance + obstacle proximity
 │   ├── _compute_pressure_gradient() - Mass-weighted pairwise repulsion
-│   ├── _enforce_minimum_separation() - Hard projection (5 iterations)
-│   └── _count_collisions() - MMD-compatible collision counting (2.1×r)
-```
-
-### Key Design Decisions
-
-1. **Sequential FM rails**: GPU contention makes parallel execution slower (tested with 2 GPUs)
-2. **Derived parameters**: Most params derived from `mmf_params.py` (only 3 core tunable)
-3. **Same interface as PP/CBS**: Drop-in replacement, uses same initialization signature
-4. **Vectorized repulsion**: All pairwise computations use PyTorch for GPU acceleration
-5. **Soft + Hard constraints**: Pairwise repulsion for smooth avoidance + hard projection as safety backstop
-6. **Dynamic mass**: Continuous implicit priority, prevents starvation
-7. **Extended horizon**: 2× base horizon with λ annealing for goal-reaching
-8. **MMD-compatible collision counting**: Uses 2.1×radius for fair comparison
-
-### Flow Matching Integration
-
-The FM planner is accessed via `self.low_level_planner_l[i]`:
-
-```python
-# Inside _compute_fm_rails()
-for i in range(self.num_agents):
-    planner = self.low_level_planner_l[i]
-    
-    # This calls FlowMatchingPlanner.__call__()
-    # Which internally:
-    #   1. Samples noise τ_0 ~ N(0, I)
-    #   2. Integrates ODE: dτ/ds = v_θ(s, τ; c)
-    #   3. Applies gradient guidance
-    #   4. Re-applies hard boundary constraints
-    #   5. Returns best obstacle-free trajectory
-    
-    rail = planner(
-        start_state=self.start_state_pos_l[i],
-        goal_state=self.goal_state_pos_l[i]
-    )
-    self.fm_rails[i] = rail
+│   ├── _project_velocity_away_from_obstacles() - Obstacle-safe velocity
+│   ├── _enforce_minimum_separation() - Hard inter-agent collision
+│   ├── _reject_obstacle_collisions() - Hard obstacle collision
+│   └── _count_collisions() - MMD-compatible collision counting
 ```
 
 ### Differences from MMD
@@ -570,7 +373,6 @@ for i in range(self.num_agents):
 | FM calls | Multiple (per conflict) | Once per agent |
 | Inter-agent handling | Spatio-temporal constraints | Pairwise repulsion |
 | Priority | Explicit (search-based) | Implicit (dynamic mass) |
-| Determinism | Depends on search | Fully deterministic |
+| Obstacle handling | In planning | Planning + runtime projection |
 
 ---
-
