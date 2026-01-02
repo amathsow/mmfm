@@ -300,12 +300,13 @@ class GLIDEPlanner:
             velocities = v_new
             new_positions = positions + velocities * self.dt
             
-            # === Step 6: Hard collision safety net (inter-agent) ===
-            new_positions = self._enforce_minimum_separation(positions, new_positions, at_goal_mask)
-
-            # === Step 7: Hard collision safety net (obstacles) ===
-            # If velocity was properly made safe in Step 4, this rarely triggers
+            # === Step 6: Hard collision safety net (obstacles) ===
+            # Do obstacle rejection FIRST, as it may move agents
             new_positions = self._reject_obstacle_collisions(positions, new_positions)
+
+            # === Step 7: Hard collision safety net (inter-agent) ===
+            # Do inter-agent AFTER obstacles, to catch any new conflicts from obstacle sliding
+            new_positions = self._enforce_minimum_separation(positions, new_positions, at_goal_mask)
 
             # Clamp positions at goal
             new_positions[at_goal_mask] = goals[at_goal_mask]
@@ -878,64 +879,30 @@ class GLIDEPlanner:
         """
         Count number of collisions in trajectories.
 
-        Counts BOTH:
-        1. Inter-agent collisions (robot-robot)
-        2. Obstacle collisions (robot-obstacle)
+        Matches MMD's inference_multi_agent.py collision counting EXACTLY:
+        - Only counts INTER-AGENT collisions (robot-robot)
+        - Does NOT count obstacle collisions (FM rails are already collision-free)
+        - Uses threshold: 2.0 × robot_radius (see MMD line 293)
 
-        Uses MMD's collision check threshold: 2.1 × robot_radius
-        (NOT vertex_constraint_radius which is 2.4 × robot_radius used for planning)
-
-        This matches check_rr_collisions in robot_planar_disk.py:
-            margin = 2.1 * self.radius
+        This is different from check_rr_collisions (2.1 × radius) used during planning.
         """
         num_collisions = 0
 
-        # MMD collision threshold: 2.1 × radius (looser than planning constraint)
-        collision_threshold = 2.1 * self.robot_radius  # 0.105m vs 0.12m planning
+        # MMD collision threshold: 2.0 × radius (see inference_multi_agent.py line 293)
+        # NOT 2.1 × radius used by check_rr_collisions during planning
+        collision_threshold = 2.0 * self.robot_radius  # 0.10m
 
         # Get actual trajectory length (may be extended beyond base horizon)
         traj_len = paths_l[0].shape[0] if paths_l else 0
 
-        # Count inter-agent collisions
+        # Count inter-agent collisions ONLY (same as MMD)
+        # MMD does NOT count obstacle collisions in post-processing
         for t in range(traj_len):
             positions_t = torch.stack([path[t, :2] for path in paths_l])
             diff = positions_t.unsqueeze(1) - positions_t.unsqueeze(0)
             dist = torch.norm(diff, dim=2)
             collisions = (dist < collision_threshold) & (dist > 1e-6)
             num_collisions += torch.sum(collisions).item() // 2
-
-        # Count obstacle collisions (using same method as FM)
-        try:
-            task = self.low_level_planner_l[0].task
-            robot = self.reference_robot
-
-            # Check if environment has obstacles (obj_fixed_list, NOT obj_list!)
-            if hasattr(task, 'env'):
-                has_obstacles = (hasattr(task.env, 'obj_fixed_list') and
-                                task.env.obj_fixed_list is not None and
-                                len(task.env.obj_fixed_list) > 0)
-
-                if has_obstacles:
-                    # Get robot radius margin - SAME AS FM (full robot radius)
-                    margin = 0.0
-                    if hasattr(robot, 'radius') and robot.radius is not None:
-                        margin = robot.radius  # Full radius, same as FM
-
-                    # Check each agent's trajectory
-                    for agent_id, path in enumerate(paths_l):
-                        # path shape: [traj_len, 4] where [:, :2] is position
-                        positions = path[:, :2]  # [traj_len, 2]
-
-                        # Check collisions using task.compute_collision (same as FM)
-                        obstacle_collisions = task.compute_collision(positions, margin=margin)  # [traj_len]
-                        num_obstacle_collisions = int(obstacle_collisions.sum().item())
-
-                        if num_obstacle_collisions > 0:
-                            print(f"{YELLOW}Agent {agent_id}: {num_obstacle_collisions} obstacle collisions detected!{RESET}")
-
-                        num_collisions += num_obstacle_collisions
-        except Exception as e:
-            print(f"{YELLOW}Warning: Could not check obstacle collisions: {e}{RESET}")
 
         return num_collisions
 

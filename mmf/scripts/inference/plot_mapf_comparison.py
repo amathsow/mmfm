@@ -108,9 +108,12 @@ def main():
 
                 if show_std and std_df is not None:
                     sub_std = std_df[std_df["comparison_method"] == method].sort_values("num_agents")
-                    y_std = sub_std[col].to_numpy() if col in sub_std.columns else None
-                    if y_std is not None and not pd.isna(y_std).all():
-                        ax.fill_between(x, y - y_std, y + y_std, alpha=0.15)
+                    # Filter to same agent counts as mean
+                    sub_std = sub_std[sub_std["num_agents"].isin(x)]
+                    if len(sub_std) == len(x) and col in sub_std.columns:
+                        y_std = sub_std[col].to_numpy()
+                        if y_std is not None and not pd.isna(y_std).all():
+                            ax.fill_between(x, y - y_std, y + y_std, alpha=0.15)
 
             ax.set_title(title)
             ax.set_xlabel("num_agents")
