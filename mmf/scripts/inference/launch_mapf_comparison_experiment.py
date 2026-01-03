@@ -4,10 +4,9 @@ MAPF comparison experiment (MMFM):
 Compare multiple multi-agent planners using Flow Matching (MMF) against MMD baselines.
 
 MMF (single-agent: FlowMatching):
-- GLIDE   [NEW] Generative Learned Inertial Decoupled Execution
+- GLIDE   Generative Learned Inertial Decoupled Execution
 - PP      Prioritized Planning with FM
 - PaPS    Priority and Path Search with FM
-- FMPBS   Flow Matching Priority-Based Search
 
 MMD baselines (single-agent: MPD):
 - PP      Prioritized Planning with Diffusion
@@ -163,7 +162,7 @@ def run_single_environment_experiment(env_config):
         print(f"[GPU {gpu_id}] [MMD] {instance_name}: Skipped (no MMD planners specified)")
 
     # -----------------------
-    # MMF: FlowMatching + (GLIDE, PP, PaPS, FMPBS)
+    # MMF: FlowMatching + (GLIDE, PP, PaPS)
     # -----------------------
     if mmf_multi_agent_planners:
         try:
@@ -203,7 +202,7 @@ if __name__ == "__main__":
     parser.add_argument('--parallel', type=int, default=1, help='Number of environments to run in parallel (default: 1 = sequential)')
     parser.add_argument('--gpus', type=str, default='0', help='Comma-separated GPU IDs to use (e.g., "0,1")')
     parser.add_argument('--mmf-planners', type=str, default=None, 
-                        help='Comma-separated MMF planners (default: GLIDE,PP,PaPS,FMPBS)')
+                        help='Comma-separated MMF planners (default: GLIDE,PP,PaPS)')
     parser.add_argument('--mmd-planners', type=str, default=None,
                         help='Comma-separated MMD planners (default: PP,ECBS)')
     parser.add_argument('--agents', type=str, default=None,
