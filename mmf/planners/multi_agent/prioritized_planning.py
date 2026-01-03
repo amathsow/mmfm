@@ -51,12 +51,10 @@ class PrioritizedPlanning:
         self.agent_color_l = plt.cm.get_cmap('tab20')(torch.linspace(0, 1, self.num_agents))
         self.start_state_pos_l = start_l
         self.goal_state_pos_l = goal_l
-        
         if start_time_l is None:
             self.start_time_l = [0] * self.num_agents
         else:
             self.start_time_l = start_time_l
-
         # Keep a reference robot for collision checking in a group of robots.
         if reference_robot is None:
             print(CYAN + 'Using the first robot in the low level planner list as the reference robot.' + RESET)
@@ -84,21 +82,23 @@ class PrioritizedPlanning:
         planner_visualizer = PlanningVisualizer(
             task=self.reference_task,
         )
+
         # Add batch dimension to all paths.
         paths_l = [path.unsqueeze(0) for path in paths_l]
+
         # If animation_duration is None or 0, don't animate and save an image instead.
         if animation_duration is None or animation_duration == 0:
             fig, ax = create_fig_and_axes()
             for agent_id in range(self.num_agents):
                 planner_visualizer.render_robot_trajectories(
-                        fig=fig,
-                        ax=ax,
-                        trajs=paths_l[agent_id],
-                        start_state=self.start_state_pos_l[agent_id],
-                        goal_state=self.goal_state_pos_l[agent_id],
-                        colors=[self.agent_color_l[agent_id]],
-                        show_robot_in_image=show_robot_in_image
-                    )
+                    fig=fig,
+                    ax=ax,
+                    trajs=paths_l[agent_id],
+                    start_state=self.start_state_pos_l[agent_id],
+                    goal_state=self.goal_state_pos_l[agent_id],
+                    colors=[self.agent_color_l[agent_id]],
+                    show_robot_in_image=show_robot_in_image
+                )
             if output_fpath is None:
                 output_fpath = os.path.join(self.results_dir, 'robot-traj.png')
             if not output_fpath.endswith('.png'):
@@ -106,26 +106,25 @@ class PrioritizedPlanning:
             print(f'Saving image to: file://{os.path.abspath(output_fpath)}')
             plt.axis('off')
             plt.savefig(output_fpath, dpi=100, bbox_inches='tight', pad_inches=0)
-
             return
-        
+
         base_file_name = Path(os.path.basename(__file__)).stem
         if output_fpath is None:
             output_fpath = os.path.join(self.results_dir, f'{base_file_name}-robot-traj.gif')
         # Render the paths.
         print(f'Rendering paths and saving to: file://{os.path.abspath(output_fpath)}')
-        
         planner_visualizer.animate_multi_robot_trajectories(
-                trajs_l=paths_l,
-                start_state_l=self.start_state_pos_l,
-                goal_state_l=self.goal_state_pos_l,
-                plot_trajs=plot_trajs,
-                video_filepath=output_fpath,
-                n_frames=max((2, paths_l[0].shape[1])) if n_frames is None else n_frames,
-                anim_time=animation_duration,
-                constraints=constraints_l,
-                colors=self.agent_color_l
-            )
+            trajs_l=paths_l,
+            start_state_l=self.start_state_pos_l,
+            goal_state_l=self.goal_state_pos_l,
+            plot_trajs=plot_trajs,
+            video_filepath=output_fpath,
+            n_frames=max((2, paths_l[0].shape[1])) if n_frames is None else n_frames,
+            # n_frames=pos_trajs_iters[-1].shape[1],
+            anim_time=animation_duration,
+            constraints=constraints_l,
+            colors=self.agent_color_l
+        )
 
     
     # ---------------------------
@@ -133,7 +132,7 @@ class PrioritizedPlanning:
     # ---------------------------
     def plan(self, runtime_limit=1000, **kwargs):
         """
-        Sequential Prioritized Planning.
+        Sequential Prioritized Planning .
 
         Each agent plans in order, with all previously planned agents' paths
         becoming constraints for subsequent agents.
@@ -153,14 +152,20 @@ class PrioritizedPlanning:
         for i in range(self.num_agents):
             # Create constraints from all previously planned agents
             constraint_l = self.create_soft_constraints_from_other_agents_paths(root, agent_id=i)
+            
+            # Make constraints hard and clip to range 
+            for c in constraint_l:
+                c.is_soft = False
+                c.t_range_l = [(max(0, min(t_range[0], params.horizon - 1)),
+                               min(params.horizon - 1, t_range[1]))
+                              for t_range in c.t_range_l]
 
             # Plan this agent using Flow Matching with constraints
             planner_output = self.low_level_planner_l[i](
                 self.start_state_pos_l[i],
                 self.goal_state_pos_l[i],
                 constraints_l=constraint_l,
-                **kwargs
-            )
+                **kwargs)
 
             # Check for planning failure
             if planner_output.trajs_final_free_idxs.shape[0] == 0:
@@ -174,6 +179,20 @@ class PrioritizedPlanning:
             # Update the root node with trajectories and best index
             root.path_bl.append(planner_output.trajs_final)
             root.ix_best_path_in_batch_l.append(ix_best_traj)
+            root.conflict_l = self.get_conflicts(root)
+            
+            # Check if this agent should use another path with fewer conflicts 
+            for ix_traj in planner_output.trajs_final_free_idxs:
+                temp_state = root.get_copy()
+                temp_state.ix_best_path_in_batch_l[i] = ix_traj
+                conflict_l = self.get_conflicts(temp_state)
+                if root.conflict_l is None:
+                    root.ix_best_path_in_batch_l[i] = ix_traj
+                    root.conflict_l = conflict_l
+                if len(conflict_l) < len(root.conflict_l):
+                    print(f'{GREEN}Found a path with fewer conflicts: {len(conflict_l)} < {len(root.conflict_l)}{RESET}')
+                    root.ix_best_path_in_batch_l[i] = ix_traj
+                    root.conflict_l = conflict_l
 
             # Check if the runtime limit has been reached
             if time.time() - start_time > runtime_limit:
@@ -210,6 +229,7 @@ class PrioritizedPlanning:
         """
         if len(state.path_bl) == 0:
             return []
+
         agent_constraint_l = []  # The output list of soft constraints.
         q_l = []
         t_range_l = []
@@ -222,51 +242,58 @@ class PrioritizedPlanning:
                 best_path_pos_other_agent = self.reference_robot.get_position(best_path_other_agent)
                 for t_other_agent in range(0, len(best_path_other_agent), 1):
                     t_agent = t_other_agent + self.start_time_l[agent_id_other] - self.start_time_l[agent_id]
-                    # The last timestep index for this agent is the length of its path - 1.
+                    # The last timestep index for this agent is the lenfth of its path - 1.
+                    # If it does not have a path stored, then create constraints for all timesteps
+                    # in the path of the other agent (starting from zero).
                     T_agent = len(state.path_bl[agent_id_other][0]) - 1
                     if agent_id >= len(state.path_bl):
                         T_agent = len(best_path_other_agent) - 1
                     else:
                         T_agent = len(state.path_bl[agent_id][0]) - 1
+
                     if 1 <= t_agent <= T_agent:
                         q_l.append(best_path_pos_other_agent[t_other_agent])
                         t_range_l.append((t_agent, t_agent + 1))
-                        # Use same constraint radius as MMD+PP
                         radius_l.append(params.vertex_constraint_radius)
+
         if len(q_l) > 0:
-            hard_constraint = MultiPointConstraint(q_l=q_l, t_range_l=t_range_l)
-            hard_constraint.radius_l = radius_l
-            hard_constraint.is_soft = False  # PP uses HARD constraints to guarantee no collisions
-            agent_constraint_l.append(hard_constraint)
+            soft_constraint = MultiPointConstraint(q_l=q_l, t_range_l=t_range_l)
+            soft_constraint.radius_l = radius_l
+            soft_constraint.is_soft = True
+            agent_constraint_l.append(soft_constraint)
         return agent_constraint_l
 
-    
-    
 
     def get_conflicts(self, state: SearchState) -> List[Conflict]:
         """
         Find conflicts between paths.
         """
+        # Get a list of best paths from the search state. Each path is shape (H, q_dim).
         best_path_l = [state.path_bl[i][ix_best_path_in_batch].squeeze(0) for i, ix_best_path_in_batch in
                        enumerate(state.ix_best_path_in_batch_l)]
-        # Pad the paths to make them all the same lenght. Different agents may have different start times, accomodate that.
+        # Pad the paths to make them all the same length. Different agents may have different start times, accommodate that.
         best_path_l = global_pad_paths(best_path_l, self.start_time_l)
-        
+
+        # Get the positions of all robots at all times.
         paths_pos_l = [self.reference_robot.get_position(path) for path in best_path_l]
+        # Return empty if no paths.
         if len(paths_pos_l) == 0:
             return []
-        max_t = max([len(path) for path in paths_pos_l]) # This should be the same for all agents
+        max_t = max([len(path) for path in paths_pos_l])  # This should be the same for all agents.
+        # Find conflicts.
         conflicts = []
         densification_factor = 1
         paths_pos_l_dense = densify_trajs(paths_pos_l, densification_factor)
         for t in range(max_t):
-            # check all robots positions at [t * densification_factor, (t + 1) * densification_factor].
+            # Check all robot positions at [t * densification_factor, (t + 1) * densification_factor].
             for t_dense in range(t * densification_factor, (t + 1) * densification_factor):
+                # Note(yorai): the last iteration will likely only have the last state in the path repeated. This is ok.
                 positions_dense = [path[t_dense] if len(path) > t_dense else path[-1] for path in paths_pos_l_dense]
                 positions_dense = torch.stack(positions_dense)  # ..., n_robots, q_dim
-                # Find collisions
+                # Find conflicts.
                 collisions_pairwise, _ = self.reference_robot.check_rr_collisions(positions_dense)
                 if torch.any(collisions_pairwise):
+                    # This node may only have paths from a (contiguous) subset of agents.
                     num_agents = positions_dense.shape[0]
                     for agent_id_a in range(num_agents):
                         for agent_id_b in range(agent_id_a + 1, num_agents):
@@ -279,9 +306,11 @@ class PrioritizedPlanning:
                                 # but use the interpolated states.
                                 conflicts.append(
                                     VertexConflict([agent_id_a, agent_id_b],
+                                                   # [paths_pos_l[agent_id_a][t_a], paths_pos_l[agent_id_b][t_b]],
                                                    [
                                                        paths_pos_l_dense[agent_id_a][t_a_dense],
                                                        paths_pos_l_dense[agent_id_b][t_b_dense]
                                                    ],
                                                    t))
+                                # print(f'Conflict between agents {agent_id_a} and {agent_id_b} at time {t}.')
         return conflicts

@@ -126,9 +126,9 @@ class GLIDEPlanner:
         # Keep moderate (10) to avoid pushing agents far off their rails
         self.pressure_k = float(kwargs.get("pressure_k", 10.0))
         
-        # λ: Task vs Safety balance (lower = prioritize reaching goal)
-        # Very low (0.05) to keep agents on collision-free rails
-        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.05))
+        # λ: Task vs Safety balance (higher = stronger collision avoidance)
+        # 0.1 works well for both obstacle and free-space environments
+        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.1))
         
         # mass_ratio: How much heavier agents become near goal
         # Higher ratio = agents near goal push through more effectively
@@ -274,15 +274,19 @@ class GLIDEPlanner:
             v_advection = self._get_advection_velocity(positions, goals, progress_idx, rail_t)
             
             # === Step 2: Compute repulsive pressure force ===
-            # Note: pressure uses dynamic mass (agents near goal/obstacles are heavier)
+            # Uses dynamic mass (agents near goal/obstacles are heavier)
             pressure_force = self._compute_pressure_gradient(positions, goals)
 
-            # === Step 3: Combine advection and pressure ===
-            # v = v_adv + λ * f_rep (dynamic mass already applied in pressure)
+            # === Step 3: Force addition with obstacle-aware dampening ===
+            # Dampen pressure near obstacles to prevent being pushed into walls
+            obstacle_proximity = self._compute_obstacle_proximity(positions)  # [N], 0=far, 1=close
+            obstacle_damping = 1.0 - 0.8 * obstacle_proximity  # 100% far, 20% close
+            pressure_force = pressure_force * obstacle_damping.unsqueeze(-1)
+            
+            # v = v_adv + λ * f_rep (additive - preserves goal-seeking)
             v_new = v_advection + self.pressure_lambda * pressure_force
             
             # === Step 4: Make velocity obstacle-safe ===
-            # CRITICAL: Before applying velocity, ensure it won't push agent into obstacles
             v_new = self._project_velocity_away_from_obstacles(positions, v_new)
             
             # Clamp to max velocity

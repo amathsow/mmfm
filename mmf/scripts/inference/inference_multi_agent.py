@@ -319,7 +319,8 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # Render.
     # ============================
     exp_name = f'mmf_single_trial'
-    if trial_success_status or len(paths_l) > 0:
+    # Only render if we have paths for ALL agents (avoid partial path render crash)
+    if len(paths_l) == num_agents:
         planner.render_paths(paths_l,
                              output_fpath=os.path.join(results_dir, f'{exp_name}.gif'),
                              animation_duration=0,
@@ -331,10 +332,12 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
                                  output_fpath=os.path.join(results_dir, f'{exp_name}.gif'),
                                  plot_trajs=True,
                                  animation_duration=10)
+    elif len(paths_l) > 0:
+        print(f"{YELLOW}Skipping render: only {len(paths_l)}/{num_agents} agents have paths{RESET}")
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 10
+    test_config_single_tile.num_agents = 20
     test_config_single_tile.instance_name = "test"
     test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PIBT", "FMPBS", "PP", "CBS", "PaPS", "LaCAM", "GLIDE", "GLIDE-MPC"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
@@ -354,9 +357,9 @@ if __name__ == '__main__':
     # ============================
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
-        #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
+        test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
-        test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
 
