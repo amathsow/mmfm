@@ -317,7 +317,7 @@ class GLIDEMPCPlanner:
         
         Higher mass neighbors → larger radius → agent i avoids them more.
         """
-        from mmf.planners.common.multi_point_constraint import MultiPointConstraint
+        from mmf.common.constraints import MultiPointConstraint
         
         constraints = []
         N = positions.shape[0]
@@ -334,12 +334,16 @@ class GLIDEMPCPlanner:
             
             # Create point constraint at neighbor's position
             # This will be used in FM guidance to avoid this position
-            neighbor_pos = positions[j].cpu().numpy()
+            neighbor_pos = positions[j].clone()
             
+            # MultiPointConstraint expects:
+            # q_l: List of configuration tensors
+            # t_range_l: List of (start, end) time tuples
+            # radius_l: List of radii
             constraint = MultiPointConstraint(
-                t_range_l=[0, self.mpc_horizon - 1],  # Active for entire short horizon
-                position=neighbor_pos.tolist(),
-                radius=effective_radius,
+                q_l=[neighbor_pos],
+                t_range_l=[(0, self.mpc_horizon - 1)],  # Active for entire short horizon
+                radius_l=[effective_radius],
                 is_soft=False  # Hard constraint
             )
             constraints.append(constraint)

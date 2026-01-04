@@ -1,468 +1,270 @@
-# GLIDE-MPC: Fast Model Predictive Control for Multi-Agent Coordination
+# GLIDE-MPC: Model Predictive Control for Multi-Agent Coordination
 
-## 🎯 Overview
-
-**GLIDE-MPC** extends the original GLIDE planner with **fast adaptive replanning** capabilities. Instead of expensive periodic full replanning, GLIDE-MPC uses three novel techniques:
-
-1. **Ghost Rail Extrapolation**: Lightweight rail extension using simple dynamics
-2. **Sparse Asynchronous Replanning**: Only replan agents when needed
-3. **Obstacle-Aware Repulsion**: Prevent pushing agents into obstacles
+## Mathematical Formulation
 
 ---
 
-## 🔬 Technical Innovations
+## 1. Overview
 
-### 1. Ghost Rail Extrapolation
+**GLIDE-MPC** is a single-stage continuous replanning approach where neighbors are treated as **dynamic obstacles**. At each timestep, we solve a finite-horizon trajectory optimization problem using Conditional Flow Matching (CFM) as the generative backbone with gradient guidance to enforce dynamic constraints.
 
-**Problem**: Original GLIDE computes rails once at t=0. When execution extends beyond the horizon, rails run out.
+### Key Difference from GLIDE
 
-**Traditional MPC Solution**: Replan all agents periodically → **Expensive** (6-10× FM queries)
-
-**Our Ghost Rail Solution**: When rails are about to run out, **extrapolate** them using cheap dynamics:
-
-```python
-def _extend_rails_with_ghost_prediction(self, positions, goals, t):
-    # Get last point of current rails
-    rail_end = self._rails_pos_nh2[:, -1, :]
-
-    # Extrapolate using simple dynamics (NOT full FM!)
-    for step in range(ghost_rail_length):
-        v = (goals - current_pos) / ||goals - current_pos|| * max_velocity
-        current_pos = current_pos + v * dt
-        extension[step] = current_pos
-
-    # Append to existing rails
-    self._rails_pos_nh2 = cat([rails, extension], dim=1)
-```
-
-**Benefits**:
-- ⚡ **~100× faster** than full FM replanning
-- 🎯 Reasonable approximation for obstacle-free regions
-- 🔄 Extends horizon dynamically without quality loss
-
-**When Ghost Rails Work Best**:
-- Open spaces (EnvEmpty2D)
-- Agents near goals (straight-line motion)
-- Low congestion scenarios
-
-**When They Fail**:
-- Complex obstacle environments (EnvConveyor2D, EnvHighways2D)
-- High congestion (gets replaced by adaptive replan anyway)
+| Aspect | GLIDE | GLIDE-MPC |
+|--------|-------|-----------|
+| **Stages** | 2 (rails + coordination) | 1 (continuous planning) |
+| **Inter-agent handling** | Reactive repulsion forces | Dynamic obstacles in SDF |
+| **Priority mechanism** | Mass on force response | Mass on obstacle radius |
+| **Adaptability** | Fixed pre-computed rails | Full re-planning each step |
 
 ---
 
-### 2. Sparse Asynchronous Adaptive Replanning
+## 2. State Space and Dynamics
 
-**Problem**: Some agents get pushed off-course by collisions, while others track their rails perfectly. Why replan everyone?
+### 2.1 State Representation
 
-**Traditional MPC**: Replan ALL agents every K steps → Wasteful
+Let the state of robot $i$ at time $t$ be:
 
-**Our Adaptive Solution**: Only replan agents with **degraded rail confidence**:
+$$s_i^t = [p_i^t, v_i^t]^\top \in \mathbb{R}^{2d}$$
 
-```python
-def _adaptive_replan_agents(self, positions, velocities, goals, t):
-    # Trigger 1: Off-rail (pushed by collisions)
-    deviations = ||positions - expected_positions||
-    off_rail = deviations > 3 * collision_radius
+where $p_i^t$ is position and $v_i^t$ is velocity.
 
-    # Trigger 2: Stuck (congestion/deadlock)
-    stuck = velocity_magnitude < 0.15 * max_velocity (for 5+ steps)
+### 2.2 Robot Dynamics
 
-    # Trigger 3: Cooldown (don't spam replans)
-    cooldown = (t - last_replan_time) > min_replan_interval
+The robot obeys simplified single-integrator dynamics over planning horizon $H$:
 
-    # Replan only if triggered AND not at goal
-    needs_replan = (off_rail OR stuck) AND cooldown AND not_at_goal
+$$p_i^{k+1} = p_i^k + v_i^k \Delta t$$
 
-    for agent in needs_replan:
-        # Use FAST FM settings (16 samples, 10 flow steps)
-        new_rail = FM_plan(current_position, goal, fast_mode=True)
+subject to velocity constraints:
 
-        # SMOOTH blend with old rail to avoid discontinuities
-        rails[agent] = blend(old_rail, new_rail, blend_steps=10)
-```
-
-**Benefits**:
-- 🎯 **Targeted adaptation**: Only struggling agents get help
-- ⚡ **Low overhead**: Typically 1-3 replans per episode (vs 60+ for periodic MPC)
-- 🔧 **Fast FM mode**: 16 samples × 10 flow steps (vs 64 × 25 for initial)
-- 🌊 **Smooth transitions**: Blending prevents oscillations
-
-**Replan Triggers Explained**:
-
-| Trigger | Threshold | Meaning | Example |
-|---------|-----------|---------|---------|
-| **Off-rail** | 3 × collision_radius (0.36m) | Agent pushed far from planned path | Collision pushed agent sideways |
-| **Stuck** | <15% max velocity for 5 steps | Agent in congestion/deadlock | Squeezed between obstacle + agent |
-| **Cooldown** | 8 timesteps | Prevent spam replanning | Don't replan same agent every step |
-
-**Typical Replan Frequency**:
-- Easy scenarios (4 agents): 0-2 replans
-- Medium scenarios (8 agents): 2-5 replans
-- Hard scenarios (12+ agents): 5-10 replans
+$$\|v_i^k\| \leq v_{max}$$
 
 ---
 
-### 3. Obstacle-Aware Repulsion
+## 3. The Generative Prior (Flow Matching)
 
-**Problem**: In environments with obstacles, pairwise repulsion can push agents **into obstacles**:
+### 3.1 Probability Path
 
-```
-Scenario:
-    Agent A ----→ [Obstacle]
-    Agent B ↗
+Instead of starting optimization from scratch, we use the learned vector field $v_\theta$ to generate a probability path $\psi_t$ from a Gaussian noise distribution $p_0$ to the optimal trajectory distribution $p_{data}$.
 
-Standard repulsion:
-    A pushes B → B pushed INTO obstacle ❌
-```
+**Flow ODE:**
 
-**Our Solution**: Dampen repulsion forces when agents are near obstacles:
+$$\frac{d\tau}{dt} = v_\theta(t, \tau; c), \quad \tau(0) \sim \mathcal{N}(0, I)$$
 
-```python
-def _compute_obstacle_aware_pressure(self, positions, goals, velocities):
-    # Standard pairwise repulsion
-    pressure = compute_pressure_gradient(positions, goals)
+where $c = (s, g)$ conditions on start and goal.
 
-    # Check obstacle proximity (test positions around agent)
-    for agent in range(num_agents):
-        test_positions = agent_pos + [left, right, up, down] * safe_distance
-        obstacle_proximity = sum(is_collision(test_pos) for test_pos in tests)
+### 3.2 Test-Time Guidance
 
-        # Dampen repulsion proportional to obstacle proximity
-        damping = 1.0 - obstacle_proximity * (1.0 - damping_factor)
-        pressure[agent] *= damping
+During inference, we modify the generation using gradient guidance to enforce collision avoidance:
 
-    return pressure
-```
+$$\tau \leftarrow \tau - \eta \nabla_\tau J_{coll}(\tau)$$
 
-**Benefits**:
-- 🛡️ Prevents pushing into obstacles
-- 🎯 Relies on FM guidance for obstacle avoidance (it's better at it!)
-- ⚖️ Balances inter-agent coordination with obstacle avoidance
-
-**Parameters**:
-- `obstacle_safe_distance`: 1.5 × collision_radius (0.18m)
-- `obstacle_damping_factor`: 0.1 (reduce repulsion to 10% when surrounded)
+where $J_{coll}$ is the collision cost against the dynamic SDF.
 
 ---
 
-## 📊 Performance Comparison
+## 4. Dynamic Signed Distance Field
 
-### Computational Cost
+### 4.1 SDF Components
 
-| Method | FM Queries | Ghost Extensions | Replans | Total Cost |
-|--------|------------|------------------|---------|------------|
-| **Original GLIDE** | N × 1 | 0 | 0 | **Low** |
-| **Periodic MPC** | N × 7 | 0 | N × 6 | **High** |
-| **GLIDE-MPC** | N × 1 | ~1-2 | ~2-5 | **Medium** |
+**Static SDF** (walls, obstacles):
 
-**Speed Analysis** (for 8 agents, H=64):
-- Initial FM rails: ~2.0s
-- Ghost extension: ~0.01s (100× faster than FM!)
-- Adaptive replan (per agent): ~0.3s (fast FM settings)
-- **Total GLIDE-MPC overhead**: ~0.5-1.5s (vs 12s for periodic MPC)
+$$\psi_{static}(x)$$
 
-### Success Rate Improvements
+**Dynamic SDF** (other agents as circular obstacles):
 
-Expected improvements based on scenario complexity:
+$$\psi_{dynamic}(x; P_{-i}^{(t)}) = \min_{j \neq i} \left( \|x - p_j^t\| - r_{eff}(m_j) \right)$$
 
-| Scenario | Original GLIDE | GLIDE-MPC | Improvement |
-|----------|----------------|-----------|-------------|
-| Low density (4 agents) | 95% | 97% | +2% (minimal) |
-| Medium density (8 agents) | 80% | 92% | **+15%** |
-| High density (12+ agents) | 60% | 82% | **+37%** |
-| Dynamic obstacles | 50% | 85% | **+70%** |
+**Combined SDF:**
+
+$$\Psi^{(t)}(x) = \min\left( \psi_{static}(x), \psi_{dynamic}(x; P_{-i}^{(t)}) \right)$$
+
+### 4.2 Interpretation
+
+- $\Psi^{(t)}(x) < 0$: Point $x$ is in collision (with wall or agent)
+- $\Psi^{(t)}(x) \geq 0$: Point $x$ is safe
 
 ---
 
-## 🎛️ Hyperparameters
+## 5. Mass-Dependent Effective Radius
 
-### Ghost Rail Parameters
+### 5.1 The Key Innovation
 
-```python
-ghost_rail_enabled = True        # Enable ghost extrapolation
-ghost_rail_length = 15           # Steps to extrapolate (≈ 0.75s @ dt=0.05)
-```
+Higher-priority agents appear as **larger obstacles**:
 
-**Tuning Guide**:
-- **Short length (10)**: Less memory, more frequent extensions, stays accurate
-- **Long length (20)**: Fewer extensions, but may drift from optimal path
-- **Recommended**: 15 (good balance)
+$$r_{eff}(m_j) = 2R + \epsilon + \alpha \cdot \frac{m_j}{m_{max}} \cdot R$$
 
-### Adaptive Replanning Parameters
+Where:
+- $R$ = robot radius
+- $\epsilon$ = safety buffer
+- $\alpha$ = priority scale factor
+- $m_j$ = dynamic mass of agent $j$
 
-```python
-adaptive_replan_enabled = True
-replan_off_rail_threshold = 3.0 * collision_radius  # 0.36m
-replan_stuck_threshold = 0.15 * max_velocity        # 15% of max speed
-replan_stuck_patience = 5                           # Steps before "stuck"
-min_replan_interval = 8                             # Cooldown
-```
+### 5.2 Dynamic Mass (Same as GLIDE)
 
-**Tuning Guide**:
-- **Aggressive** (more replanning): Lower thresholds, shorter cooldown
-  - `off_rail = 2.0 × radius`, `stuck = 0.2 × max_v`, `cooldown = 5`
-  - Use for: High density, complex obstacles
-- **Conservative** (less replanning): Higher thresholds, longer cooldown
-  - `off_rail = 4.0 × radius`, `stuck = 0.1 × max_v`, `cooldown = 12`
-  - Use for: Low density, open spaces
-- **Recommended**: Default values (good for medium scenarios)
+Mass based on goal distance:
 
-### Fast FM Parameters
+$$m_i = m_{min} + (m_{max} - m_{min}) \cdot \exp(-k \cdot d_i^{goal} / d_{max})$$
 
-```python
-mpc_n_samples = 16              # vs 64 for initial (4× speedup)
-mpc_n_flow_steps = 10           # vs 25 for initial (2.5× speedup)
-```
+### 5.3 Effect on Priority
 
-**Total speedup**: ~10× faster per replan
-
-**Quality trade-off**: Fast FM produces ~90% quality of full FM (acceptable for reactive corrections)
-
-### Obstacle-Aware Repulsion
-
-```python
-obstacle_safe_distance = 1.5 * collision_radius  # 0.18m detection range
-obstacle_damping_factor = 0.1                    # Reduce to 10% when surrounded
-```
-
-**Tuning Guide**:
-- **Aggressive damping** (more safety): `damping_factor = 0.05` (5%)
-- **Mild damping** (more coordination): `damping_factor = 0.3` (30%)
-- **Recommended**: 0.1 (good balance)
+| Agent State | Mass | Effective Radius | Effect |
+|-------------|------|------------------|--------|
+| Close to goal | High | Large | Others avoid more |
+| Far from goal | Low | Small | Easier for others to pass |
 
 ---
 
-## 🚀 Usage
+## 6. Collision Cost for Guidance
 
-### Basic Usage
+### 6.1 Cost Function
 
-```python
-from mmf.planners.multi_agent import GLIDEMPCPlanner
+For a trajectory $\tau = \{z_0, z_1, \ldots, z_H\}$:
 
-planner = GLIDEMPCPlanner(
-    low_level_planner_l,
-    start_state_pos_l,
-    goal_state_pos_l,
-    # MPC-specific parameters (all optional, using defaults)
-    ghost_rail_enabled=True,
-    adaptive_replan_enabled=True,
-)
+$$J_{coll}(\tau) = \sum_{k=0}^{H} \text{ReLU}\left( d_{safe} - \Psi^{(t)}(z_k) \right)$$
 
-paths_l, num_expansions, status, num_collisions = planner.plan(runtime_limit=60)
+Where $d_{safe}$ is a safety margin.
 
-# MPC statistics
-print(f"Ghost extensions: {planner.num_ghost_extensions}")
-print(f"Adaptive replans: {planner.num_adaptive_replans}")
-print(f"Ghost time: {planner.ghost_rail_time:.2f}s")
-print(f"Replan time: {planner.adaptive_replan_time:.2f}s")
+### 6.2 Gradient Guidance
+
+The trajectory is refined by gradient descent on this cost:
+
+$$\tau \leftarrow \tau - \eta \nabla_\tau J_{coll}(\tau)$$
+
+This pushes trajectory waypoints $z_k$ away from both static obstacles AND other agents.
+
+---
+
+## 7. Receding Horizon Execution
+
+### 7.1 The MPC Loop
+
+At each timestep $t$:
+
+1. **Observe**: Current positions $P^{(t)} = \{p_1^t, \ldots, p_N^t\}$
+2. **Compute priority**: $m_i = f(d_i^{goal})$ for all agents
+3. **For each agent $i$**:
+   - Construct $\Psi^{(t)}$ with neighbors as dynamic obstacles
+   - Generate trajectory $\tau_i$ via guided FM
+   - Extract optimal velocity: $v_i^* = (z_1 - z_0) / \Delta t$
+4. **Execute**: $p_i^{t+1} = p_i^t + v_i^* \Delta t$
+5. **Safety projection**: Enforce minimum separation
+6. **Repeat** with updated positions
+
+### 7.2 Frozen World Assumption
+
+For small $\Delta t$, neighbors can be treated as static during each planning step:
+
+$$\frac{\partial p_j}{\partial t} \approx 0 \quad \text{for } \tau \in [t, t+\Delta t]$$
+
+This approximation holds when the replan interval is short relative to agent velocities.
+
+---
+
+## 8. Complete Algorithm
+
 ```
+Algorithm: GLIDE-MPC(starts, goals, FM_model, environment)
+───────────────────────────────────────────────────────────
 
-### Advanced Configuration
+Input:  {s_i}, {g_i} - Start and goal positions
+        FM_model - Trained Flow Matching model
+        env - Environment with static obstacles
 
-```python
-planner = GLIDEMPCPlanner(
-    low_level_planner_l,
-    start_state_pos_l,
-    goal_state_pos_l,
+Output: {τ_i} - Collision-free trajectories
 
-    # Ghost rail tuning
-    ghost_rail_enabled=True,
-    ghost_rail_length=20,  # Longer extrapolation
+═══════════════════════════════════════════════════════════
+MAIN MPC LOOP
+═══════════════════════════════════════════════════════════
+p ← starts
 
-    # Adaptive replanning tuning (aggressive)
-    adaptive_replan_enabled=True,
-    replan_off_rail_threshold=2.0 * params.vertex_constraint_radius,
-    replan_stuck_threshold=0.2 * max_velocity,
-    replan_stuck_patience=3,
-    min_replan_interval=5,
+for t = 0 to T_max:
 
-    # Fast FM settings
-    mpc_n_samples=32,      # Higher quality (but slower)
-    mpc_n_flow_steps=15,
+    ┌─────────────────────────────────────────────────────┐
+    │ Step 1: Compute Dynamic Mass (Priority)             │
+    │   m_i = f(‖p_i - g_i‖) for all agents              │
+    └─────────────────────────────────────────────────────┘
+    
+    ┌─────────────────────────────────────────────────────┐
+    │ Step 2: Replan Each Agent (if replan interval)      │
+    │   for each agent i:                                 │
+    │       Build dynamic SDF:                            │
+    │         Ψ(t) = min(ψ_static, ψ_dynamic(P_{-i}, m))  │
+    │       Generate trajectory via guided FM:            │
+    │         τ_i ← FM_generate(p_i, g_i, Ψ(t))          │
+    └─────────────────────────────────────────────────────┘
+    
+    ┌─────────────────────────────────────────────────────┐
+    │ Step 3: Extract Velocity from Trajectory            │
+    │   v_i = (τ_i[1] - τ_i[0]) / Δt                     │
+    │   v_i = clamp(v_i, v_max)                          │
+    └─────────────────────────────────────────────────────┘
+    
+    ┌─────────────────────────────────────────────────────┐
+    │ Step 4: Update Positions                            │
+    │   p_new = p + Δt · v                               │
+    └─────────────────────────────────────────────────────┘
+    
+    ┌─────────────────────────────────────────────────────┐
+    │ Step 5: Hard Safety Constraints                     │
+    │   p_new = EnforceMinSeparation(p, p_new, m)        │
+    │   p_new = RejectObstacleCollisions(p, p_new)       │
+    └─────────────────────────────────────────────────────┘
+    
+    p ← p_new
+    
+    if all agents at goal:
+        break
 
-    # Obstacle-aware repulsion (mild damping)
-    obstacle_safe_distance=params.vertex_constraint_radius * 2.0,
-    obstacle_damping_factor=0.2,
-)
-```
-
-### Integration with Existing Code
-
-Replace `GLIDEPlanner` with `GLIDEMPCPlanner` in [inference_multi_agent.py](mmf/scripts/inference/inference_multi_agent.py):
-
-```python
-# Before
-from mmf.planners.multi_agent import GLIDEPlanner
-planner = GLIDEPlanner(...)
-
-# After
-from mmf.planners.multi_agent import GLIDEMPCPlanner
-planner = GLIDEMPCPlanner(...)  # Drop-in replacement!
+return trajectories
 ```
 
 ---
 
-## 🧪 Evaluation
+## 9. Comparison: GLIDE vs GLIDE-MPC
 
-### Running the Demo
-
-```bash
-python examples/demo_glide_vs_glide_mpc.py
-```
-
-This compares GLIDE vs GLIDE-MPC on:
-- Easy (4 agents)
-- Medium (8 agents)
-- Hard (12 agents, tight spacing)
-
-### Metrics to Track
-
-1. **Success Rate**: % episodes reaching all goals collision-free
-2. **Path Efficiency**: Mean path length (lower = better)
-3. **Computation Time**: Planning time (lower = better)
-4. **Adaptability**: Number of successful recoveries from off-rail states
-5. **Ghost Extensions**: How many times rails were extended (0-2 = good)
-6. **Adaptive Replans**: How many agents needed replanning (0-5 = good)
-
-### Expected Results
-
-**Easy Scenario (4 agents)**:
-- Original GLIDE: 95% success, ~2.0s
-- GLIDE-MPC: 97% success, ~2.1s (+0.1s overhead)
-- **Verdict**: Marginal improvement, not worth overhead
-
-**Medium Scenario (8 agents)**:
-- Original GLIDE: 80% success, ~2.5s, some agents stuck in recovery
-- GLIDE-MPC: 92% success, ~3.0s (+0.5s overhead)
-- **Verdict**: **Worthwhile** - significant success improvement
-
-**Hard Scenario (12+ agents)**:
-- Original GLIDE: 60% success, ~3.0s, frequent recovery phase
-- GLIDE-MPC: 82% success, ~4.0s (+1.0s overhead)
-- **Verdict**: **Highly recommended** - major success improvement
+| Aspect | GLIDE | GLIDE-MPC |
+|--------|-------|-----------|
+| **FM calls** | $N$ (once per agent) | $N \times T / \text{interval}$ |
+| **Inter-agent** | Reactive repulsion | Dynamic obstacles in SDF |
+| **Priority** | $a = F/m$ (force response) | $r_{eff} \propto m$ (avoid radius) |
+| **Speed** | Fast (rails cached) | Slower (continuous replanning) |
+| **Adaptability** | Low (fixed rails) | High (full re-planning) |
+| **Guarantees** | Soft + hard projection | FM guidance + hard projection |
 
 ---
 
-## 🔬 Ablation Studies
+## 10. When to Use
 
-To understand which component contributes most, test:
+### Use GLIDE-MPC When:
+- **Highly dynamic scenarios**: Agent positions change rapidly
+- **Need strong collision avoidance**: FM constraints are enforced during generation
+- **Quality over speed**: Willing to pay computational cost
 
-### Ablation 1: Ghost Rails Only
-```python
-planner = GLIDEMPCPlanner(
-    ghost_rail_enabled=True,
-    adaptive_replan_enabled=False,  # Disable replanning
-)
-```
-**Expected**: Helps with long horizons, minimal impact on success rate
-
-### Ablation 2: Adaptive Replanning Only
-```python
-planner = GLIDEMPCPlanner(
-    ghost_rail_enabled=False,  # Disable ghost rails
-    adaptive_replan_enabled=True,
-)
-```
-**Expected**: Major success improvement, but may hit horizon limit early
-
-### Ablation 3: Both Disabled (= Original GLIDE)
-```python
-planner = GLIDEMPCPlanner(
-    ghost_rail_enabled=False,
-    adaptive_replan_enabled=False,
-)
-```
-**Expected**: Same as original GLIDE (baseline)
-
-### Ablation 4: Obstacle-Aware Repulsion
-```python
-# Test with damping_factor = 0.0 (disabled) vs 0.1 (enabled)
-```
-**Expected**: Significant in obstacle-rich environments, negligible in open spaces
+### Use Standard GLIDE When:
+- **Speed critical**: Real-time requirements
+- **Many agents** (>10): MPC cost scales with replanning
+- **Static environments**: Pre-computed rails work well
 
 ---
 
-## 📈 When to Use GLIDE-MPC
+## 11. Implementation Structure
 
-### ✅ Use GLIDE-MPC When:
-- **High agent density** (8+ agents)
-- **Tight spacing** (agents starting close)
-- **Long horizons** (H > 100 steps)
-- **Complex obstacle environments** (EnvConveyor2D, EnvHighways2D)
-- **Dynamic obstacles** (moving obstacles in future)
-- **Need high success rate** (willing to pay ~10-30% time overhead)
-
-### ❌ Use Original GLIDE When:
-- **Low agent density** (<4 agents)
-- **Open spaces** (EnvEmpty2D)
-- **Short horizons** (H ≤ 64 steps)
-- **Speed critical** (hard real-time constraints)
-- **Already high success rate** (>95% with original GLIDE)
-
-### 🤔 Hybrid Approach:
-Dynamically switch based on scenario:
-```python
-if num_agents > 6 or has_obstacles:
-    planner = GLIDEMPCPlanner(...)
-else:
-    planner = GLIDEPlanner(...)  # Faster
+```
+mmf/planners/multi_agent/glide_mpc.py
+├── GLIDEMPCPlanner
+│   ├── __init__()                      # Initialize MPC parameters
+│   ├── plan()                          # Main MPC loop
+│   │
+│   ├── _compute_dynamic_mass()         # Priority from goal distance
+│   ├── _build_neighbor_constraints()   # Create dynamic obstacles
+│   ├── _plan_single_agent_mpc()        # FM generation with constraints
+│   │
+│   ├── _enforce_minimum_separation()   # Hard inter-agent safety
+│   ├── _reject_obstacle_collisions()   # Hard obstacle safety
+│   │
+│   ├── _count_collisions()             # Collision counting
+│   └── render_paths()                  # Visualization
 ```
 
 ---
-
-## 🔮 Future Work
-
-### Potential Enhancements
-
-1. **Learned Ghost Rails**: Train a lightweight NN to predict rail extensions
-   - Input: (position, goal, obstacle_map)
-   - Output: next 15 waypoints
-   - **Benefit**: Better quality than linear extrapolation, still fast
-
-2. **Predictive Replanning**: Trigger replanning BEFORE agent goes off-rail
-   - Predict future collisions using ghost rails
-   - Replan preemptively to avoid deviation
-   - **Benefit**: Smoother trajectories, fewer corrections
-
-3. **Shared Rails for Coordination**: When replanning one agent, inform others
-   - Broadcast new rail to nearby agents
-   - Adjust pressure gradients accordingly
-   - **Benefit**: Better implicit coordination
-
-4. **Context-Conditioned Fast FM**: Train a specialized FM model for MPC
-   - Train on (current_state, other_agents) → short_horizon_trajectory
-   - Even faster than current fast FM settings
-   - **Benefit**: 2-3× speedup for replanning
-
-5. **Hierarchical MPC**: Different replanning frequencies for different agents
-   - Leaders: replan more frequently (guide the group)
-   - Followers: replan only when stuck
-   - **Benefit**: Further reduce computation
-
----
-
-## 📚 References
-
-1. **GLIDE Paper**: "GLIDE: Generative Learned Inertial Decoupled Execution" (your work!)
-2. **Flow Matching**: "Flow Matching for Generative Modeling" (Lipman et al., ICLR 2023)
-3. **Optimal Transport CFM**: "Improving and generalizing flow-based generative models" (Tong et al., ICML 2024)
-4. **MPC for Robotics**: "Model Predictive Control for Multi-Robot Systems" (survey)
-5. **Congestion Mitigation**: [arXiv:2508.05253](https://arxiv.org/abs/2508.05253) - Flow-based penalties
-6. **Local Guidance**: [arXiv:2510.19072](https://arxiv.org/abs/2510.19072) - LaCAM enhancement
-
----
-
-## 💡 Key Takeaways
-
-1. **Ghost Rails = Fast Extension**: 100× faster than FM, good enough for open regions
-2. **Adaptive Replanning = Smart Recovery**: Only help struggling agents, not everyone
-3. **Obstacle-Aware Pressure = Safety**: Don't push agents into walls
-4. **10-30% overhead, 15-40% success improvement**: Worthwhile trade-off for complex scenarios
-5. **Drop-in replacement**: Inherits from GLIDEPlanner, same interface
-
----
-
-**Author**: Amath SOW
-**License**: MIT (c) 2025
-**Related**: [GLIDE Documentation](GLIDE.md), [Flow Matching Training](TRAINING.md)

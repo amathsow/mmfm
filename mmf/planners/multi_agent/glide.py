@@ -269,25 +269,14 @@ class GLIDEPlanner:
                 break
 
             # === Step 1: Advection - Get velocity from FM rails ===
-            # Use clamped time index for rail lookup (rails only have 'horizon' points)
             rail_t = min(t, self.horizon - 1)
             v_advection = self._get_advection_velocity(positions, goals, progress_idx, rail_t)
             
             # === Step 2: Compute repulsive pressure force ===
-            # Uses dynamic mass (agents near goal/obstacles are heavier)
             pressure_force = self._compute_pressure_gradient(positions, goals)
 
-            # === Step 3: Force addition with obstacle-aware dampening ===
-            # Dampen pressure near obstacles to prevent being pushed into walls
-            obstacle_proximity = self._compute_obstacle_proximity(positions)  # [N], 0=far, 1=close
-            obstacle_damping = 1.0 - 0.8 * obstacle_proximity  # 100% far, 20% close
-            pressure_force = pressure_force * obstacle_damping.unsqueeze(-1)
-            
-            # v = v_adv + λ * f_rep (additive - preserves goal-seeking)
+            # === Step 3: Combine to get desired velocity ===
             v_new = v_advection + self.pressure_lambda * pressure_force
-            
-            # === Step 4: Make velocity obstacle-safe ===
-            v_new = self._project_velocity_away_from_obstacles(positions, v_new)
             
             # Clamp to max velocity
             v_norms = torch.norm(v_new, dim=1, keepdim=True).clamp_min(1e-6)
@@ -304,12 +293,11 @@ class GLIDEPlanner:
             velocities = v_new
             new_positions = positions + velocities * self.dt
             
-            # === Step 6: Hard collision safety net (obstacles) ===
-            # Do obstacle rejection FIRST, as it may move agents
+            # === Step 4: Hard collision safety nets ===
+            # Obstacle rejection first
             new_positions = self._reject_obstacle_collisions(positions, new_positions)
-
-            # === Step 7: Hard collision safety net (inter-agent) ===
-            # Do inter-agent AFTER obstacles, to catch any new conflicts from obstacle sliding
+            
+            # Inter-agent separation (hard guarantee)
             new_positions = self._enforce_minimum_separation(positions, new_positions, at_goal_mask)
 
             # Clamp positions at goal
@@ -563,69 +551,8 @@ class GLIDEPlanner:
                         
         except Exception as e:
             pass  # Fail silently, return zeros
-        
-        return proximity
 
-    def _project_velocity_away_from_obstacles(self, positions: torch.Tensor, 
-                                               velocities: torch.Tensor) -> torch.Tensor:
-        """
-        Adjust velocities near obstacles to prevent collision.
-        
-        Simple approach: only intervene when VERY close (about to collide).
-        Otherwise, trust the FM rails which are already collision-free.
-        """
-        N = positions.shape[0]
-        v_modified = velocities.clone()
-        
-        try:
-            task = self.low_level_planner_l[0].task
-            env = task.env
-            
-            has_obstacles = (hasattr(env, 'obj_fixed_list') and 
-                           env.obj_fixed_list is not None and 
-                           len(env.obj_fixed_list) > 0)
-            
-            if not has_obstacles or not hasattr(env, 'compute_sdf'):
-                return v_modified
-            
-            # Only intervene when VERY close (1.5x robot radius)
-            danger_dist = self.robot_radius * 1.5
-            
-            for i in range(N):
-                pos = positions[i]
-                vel = velocities[i]
-                vel_norm = torch.norm(vel)
-                
-                if vel_norm < 1e-6:
-                    continue
-                    
-                sdf_val = env.compute_sdf(pos.unsqueeze(0).unsqueeze(0))[0, 0].item()
-                
-                # Only intervene when very close to obstacle
-                if sdf_val < danger_dist:
-                    grad = self._compute_sdf_gradient(env, pos)
-                    grad_norm = torch.norm(grad)
-                    
-                    if grad_norm < 1e-6:
-                        continue
-                    
-                    normal = grad / grad_norm
-                    vel_dir = vel / vel_norm
-                    dot = torch.dot(vel_dir, normal)
-                    
-                    # Only modify if heading toward obstacle
-                    if dot < 0:
-                        # Remove component toward obstacle
-                        v_tangent = vel - dot * vel_norm * normal
-                        
-                        # Strong blend when very close
-                        blend = (danger_dist - sdf_val) / danger_dist
-                        v_modified[i] = (1.0 - blend) * vel + blend * v_tangent
-                        
-        except Exception as e:
-            pass
-        
-        return v_modified
+        return proximity
 
     def _reject_obstacle_collisions_with_flag(self, old_positions: torch.Tensor,
                                               new_positions: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -823,46 +750,35 @@ class GLIDEPlanner:
         """
         HARD collision enforcement - guarantees minimum separation.
         
-        Two-phase approach:
-        1. Soft correction for comfort zone (collision_radius * 1.3)
-        2. HARD correction to guarantee collision_radius is never violated
+        Uses dynamic mass for fair push distribution.
         """
         N = self.num_agents
         goals = torch.stack(self.goal_state_pos_l)
+        mass = self._compute_dynamic_mass(new_positions, goals)
         
-        # Compute dynamic mass for all agents
-        mass = self._compute_dynamic_mass(new_positions, goals)  # [N]
-        
-        # Iterate multiple times to resolve all conflicts
         result = new_positions.clone()
         
-        for iteration in range(5):  # Multiple iterations for complex conflicts
-            # Check pairwise distances
-            diff = result.unsqueeze(0) - result.unsqueeze(1)  # [N, N, 2]
-            r = torch.norm(diff, dim=2)  # [N, N]
+        for iteration in range(5):
+            diff = result.unsqueeze(0) - result.unsqueeze(1)
+            r = torch.norm(diff, dim=2)
             
-            # Find pairs that violate collision radius
             colliding = (r < self.collision_radius) & (r > 1e-6)
             
             if not colliding.any():
-                break  # No collisions, done
+                break
             
-            # Apply corrections
             for i in range(N):
                 for j in range(i + 1, N):
                     if not colliding[i, j]:
                         continue
                     
-                    # Direction from j to i
                     d = result[i] - result[j]
                     dist = r[i, j].item()
                     direction = d / max(dist, 1e-6)
                     
-                    # HARD: push apart to exactly collision_radius (with small margin)
-                    target_dist = self.collision_radius * 1.05  # Small margin
+                    target_dist = self.collision_radius * 1.05
                     push_needed = target_dist - dist
                     
-                    # Mass-based distribution
                     inv_mass_i = 1.0 / mass[i].item()
                     inv_mass_j = 1.0 / mass[j].item()
                     total_inv = inv_mass_i + inv_mass_j + 1e-6
@@ -870,7 +786,6 @@ class GLIDEPlanner:
                     frac_i = inv_mass_i / total_inv
                     frac_j = inv_mass_j / total_inv
                     
-                    # Apply push
                     push = direction * push_needed
                     if not at_goal_mask[i]:
                         result[i] = result[i] + push * frac_i

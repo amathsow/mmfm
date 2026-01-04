@@ -4,9 +4,10 @@ MAPF comparison experiment (MMFM):
 Compare multiple multi-agent planners using Flow Matching (MMF) against MMD baselines.
 
 MMF (single-agent: FlowMatching):
-- GLIDE   Generative Learned Inertial Decoupled Execution
-- PP      Prioritized Planning with FM
-- PaPS    Priority and Path Search with FM
+- GLIDE     Generative Learned Inertial Decoupled Execution
+- GLIDE-MPC GLIDE with Model Predictive Control
+- PP        Prioritized Planning with FM
+- PaPS      Priority and Path Search with FM
 
 MMD baselines (single-agent: MPD):
 - PP      Prioritized Planning with Diffusion
@@ -162,7 +163,7 @@ def run_single_environment_experiment(env_config):
         print(f"[GPU {gpu_id}] [MMD] {instance_name}: Skipped (no MMD planners specified)")
 
     # -----------------------
-    # MMF: FlowMatching + (GLIDE, PP, PaPS)
+    # MMF: FlowMatching + (GLIDE, GLIDE-MPC, PP, PaPS)
     # -----------------------
     if mmf_multi_agent_planners:
         try:
@@ -202,7 +203,7 @@ if __name__ == "__main__":
     parser.add_argument('--parallel', type=int, default=1, help='Number of environments to run in parallel (default: 1 = sequential)')
     parser.add_argument('--gpus', type=str, default='0', help='Comma-separated GPU IDs to use (e.g., "0,1")')
     parser.add_argument('--mmf-planners', type=str, default=None, 
-                        help='Comma-separated MMF planners (default: GLIDE,PP,PaPS)')
+                        help='Comma-separated MMF planners (default: GLIDE,GLIDE-MPC,PP,PaPS)')
     parser.add_argument('--mmd-planners', type=str, default=None,
                         help='Comma-separated MMD planners (default: PP,ECBS)')
     parser.add_argument('--agents', type=str, default=None,
@@ -227,7 +228,7 @@ if __name__ == "__main__":
         experiment_instance_names = ["EnvEmpty2DRobotPlanarDiskRandom"]  # Just one environment
         num_agents_test = [10]  # 10 agents for meaningful test
         # Test with subset of planners
-        mmf_multi_agent_planners = ["GLIDE", "PP"]  # Test GLIDE vs PP
+        mmf_multi_agent_planners = ["GLIDE", "GLIDE-MPC", "PP"]  # Test GLIDE variants vs PP
         mmd_multi_agent_planners = ["PP"]  # Quick MMD baseline
         print("=" * 60)
         print("🧪 TEST MODE - Quick verification")
@@ -251,7 +252,7 @@ if __name__ == "__main__":
         
         # Full planner suites
         # MMF: Flow Matching based planners
-        mmf_multi_agent_planners = ["GLIDE","PaPS"]
+        mmf_multi_agent_planners = ["GLIDE", "GLIDE-MPC", "PP", "PaPS"]
         # MMD: Diffusion (MPD) based planners  
         mmd_multi_agent_planners = ["PP", "ECBS"]
         
