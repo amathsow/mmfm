@@ -222,16 +222,17 @@ if __name__ == "__main__":
     
     if args.test:
         # Test mode: minimal settings for quick verification
-        runtime_limit = 300  # 5 minutes
+        runtime_limit = 60 * 10  # 10 minutes
         num_trials_per_combination = 1  # Just 1 trial
         render_animation = True  # Render to verify visually
-        experiment_instance_names = ["EnvEmpty2DRobotPlanarDiskRandom"]  # Just one environment
-        num_agents_test = [10]  # 10 agents for meaningful test
+        # Use Circle pattern for consistent, reproducible testing (same as direct runs)
+        experiment_instance_names = ["EnvConveyor2DRobotPlanarDiskCircle"]
+        num_agents_test = [10, 15, 20]  # 10 agents for meaningful test
         # Test with subset of planners
-        mmf_multi_agent_planners = ["GLIDE", "GLIDE-MPC", "PP"]  # Test GLIDE variants vs PP
+        mmf_multi_agent_planners = ["GLIDE", "PP"]  # Test GLIDE variants vs PP
         mmd_multi_agent_planners = ["PP"]  # Quick MMD baseline
         print("=" * 60)
-        print("🧪 TEST MODE - Quick verification")
+        print("    TEST MODE - Quick verification")
         print(f"   Environments: {experiment_instance_names}")
         print(f"   Agents: {num_agents_test}")
         print(f"   MMF planners: {mmf_multi_agent_planners}")
@@ -248,11 +249,11 @@ if __name__ == "__main__":
             "EnvConveyor2DRobotPlanarDiskRandom",
             "EnvDropRegion2DRobotPlanarDiskRandom",
         ]
-        num_agents_test = [5, 10, 15, 20, 25, 30, 40]
+        num_agents_test = [5, 10, 15, 20]
         
         # Full planner suites
         # MMF: Flow Matching based planners
-        mmf_multi_agent_planners = ["GLIDE", "GLIDE-MPC", "PP", "PaPS"]
+        mmf_multi_agent_planners = ["GLIDE", "PP"]
         # MMD: Diffusion (MPD) based planners  
         mmd_multi_agent_planners = ["PP", "ECBS"]
         

@@ -109,12 +109,13 @@ class GLIDEPlanner:
             raise ValueError('Start or goal states are invalid.')
 
         # ============================================================
-        # DERIVED FROM low-level planner (single source of truth)
+        # DERIVED FROM low-level planner 
         # ============================================================
-        self.robot_radius = params.robot_planar_disk_radius      # 0.05m
-        self.collision_radius = params.vertex_constraint_radius  # 0.12m (2.4 × radius)
-        self.horizon = self.low_level_planner_l[0].n_support_points  # From FM planner
-        self.dt = self.low_level_planner_l[0].dt                     # From FM planner (trajectory_duration / horizon)
+        self.robot_radius = params.robot_planar_disk_radius     
+       
+        self.collision_radius = self.robot_radius * 2.1          
+        self.horizon = self.low_level_planner_l[0].n_support_points  
+        self.dt = self.low_level_planner_l[0].dt                    
         # Goal tolerance: use robot_radius for success check (looser than collision_radius)
         # This prevents agents from being marked "at goal" too early
         self.goal_tolerance = self.robot_radius                  # 0.05m - only stop when very close
@@ -127,8 +128,7 @@ class GLIDEPlanner:
         self.pressure_k = float(kwargs.get("pressure_k", 10.0))
         
         # λ: Task vs Safety balance (higher = stronger collision avoidance)
-        # 0.1 works well for both obstacle and free-space environments
-        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.1))
+        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.15))
         
         # mass_ratio: How much heavier agents become near goal
         # Higher ratio = agents near goal push through more effectively
