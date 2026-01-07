@@ -90,8 +90,7 @@ class GLIDEMPCPlanner:
         # CORE PARAMETERS
         # ============================================================
         self.robot_radius = params.robot_planar_disk_radius      # 0.05m
-        # Use same collision radius as MMD: 2.1 × radius (see robot_planar_disk.py check_rr_collisions)
-        self.collision_radius = self.robot_radius * 2.1          # 0.105m (matches MMD)
+        self.collision_radius = self.robot_radius * 2.4          # r_c = 2.4r
         self.horizon = self.low_level_planner_l[0].n_support_points
         self.dt = self.low_level_planner_l[0].dt
         self.goal_tolerance = self.robot_radius

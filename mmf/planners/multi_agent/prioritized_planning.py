@@ -264,6 +264,7 @@ class PrioritizedPlanning:
         return agent_constraint_l
 
 
+
     def get_conflicts(self, state: SearchState) -> List[Conflict]:
         """
         Find conflicts between paths.

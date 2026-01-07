@@ -334,7 +334,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 10
+    test_config_single_tile.num_agents = 20
     test_config_single_tile.instance_name = "test"
     test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "PaPS", "GLIDE", "GLIDE-MPC"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"

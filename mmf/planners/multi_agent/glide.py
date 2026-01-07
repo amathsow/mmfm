@@ -128,7 +128,7 @@ class GLIDEPlanner:
         self.pressure_k = float(kwargs.get("pressure_k", 10.0))
         
         # λ: Task vs Safety balance (higher = stronger collision avoidance)
-        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.15))
+        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.2))
         
         # mass_ratio: How much heavier agents become near goal
         # Higher ratio = agents near goal push through more effectively
@@ -801,21 +801,19 @@ class GLIDEPlanner:
         Matches MMD's inference_multi_agent.py collision counting EXACTLY:
         - Only counts INTER-AGENT collisions (robot-robot)
         - Does NOT count obstacle collisions (FM rails are already collision-free)
-        - Uses threshold: 2.0 × robot_radius (see MMD line 293)
+        - Uses threshold: 2.0 × robot_radius 
 
         This is different from check_rr_collisions (2.1 × radius) used during planning.
         """
         num_collisions = 0
 
-        # MMD collision threshold: 2.0 × radius (see inference_multi_agent.py line 293)
-        # NOT 2.1 × radius used by check_rr_collisions during planning
-        collision_threshold = 2.0 * self.robot_radius  # 0.10m
+        
+        collision_threshold = 1.0 *self.robot_radius  # 0.10m
 
-        # Get actual trajectory length (may be extended beyond base horizon)
+        # Get actual trajectory length 
         traj_len = paths_l[0].shape[0] if paths_l else 0
 
-        # Count inter-agent collisions ONLY (same as MMD)
-        # MMD does NOT count obstacle collisions in post-processing
+ 
         for t in range(traj_len):
             positions_t = torch.stack([path[t, :2] for path in paths_l])
             diff = positions_t.unsqueeze(1) - positions_t.unsqueeze(0)

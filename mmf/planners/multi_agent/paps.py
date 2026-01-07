@@ -150,8 +150,10 @@ class PaPSPlanner:
             print(f"{RED}Invalid start/goal configuration{RESET}")
             return [], 0, TrialSuccessStatus.FAIL_COLLISION_AGENTS, 0
 
-        # Initialize with default priority ordering (0, 1, 2, ...)
-        initial_ordering = tuple(range(self.num_agents))
+        # Compute intelligent initial priority ordering
+        initial_ordering = self._compute_intelligent_priority()
+        print(f"{CYAN}Initial priority ordering: {initial_ordering}{RESET}")
+        
         initial_state = PaPSState(
             priority_ordering=initial_ordering,
             assigned_paths={},
@@ -326,7 +328,8 @@ class PaPSPlanner:
             if self.num_priority_orderings_tried < self.max_priority_changes:
                 alternative_orderings = self._generate_alternative_priorities(
                     state.priority_ordering,
-                    next_agent_idx
+                    next_agent_idx,
+                    state.assigned_paths  # Pass paths for smarter swapping
                 )
 
                 for new_ordering in alternative_orderings:
@@ -390,30 +393,112 @@ class PaPSPlanner:
     def _generate_alternative_priorities(
         self,
         current_ordering: Tuple[int, ...],
-        failed_idx: int
+        failed_idx: int,
+        assigned_paths: Dict[int, torch.Tensor] = None
     ) -> List[Tuple[int, ...]]:
         """
         Generate alternative priority orderings when planning fails.
 
-        Strategy: Swap failed agent with earlier agents to give it higher priority.
+        Strategy: Swap failed agent with agents whose paths likely conflict.
+        Prioritize swaps based on path intersection likelihood.
 
         Args:
             current_ordering: Current priority ordering
             failed_idx: Index where planning failed
+            assigned_paths: Paths of already-assigned agents
 
         Returns:
-            List of alternative priority orderings
+            List of alternative priority orderings (best swaps first)
         """
-        alternatives = []
-
-        # Try swapping failed agent with earlier agents
+        failed_agent = current_ordering[failed_idx]
+        failed_start = self.start_state_pos_l[failed_agent]
+        failed_goal = self.goal_state_pos_l[failed_agent]
+        
+        # Score each potential swap by conflict likelihood
+        swap_scores = []
         for swap_idx in range(failed_idx):
+            swap_agent = current_ordering[swap_idx]
+            
+            # Check if swap agent's path intersects with failed agent's region
+            if assigned_paths and swap_agent in assigned_paths:
+                # Use actual path
+                path = assigned_paths[swap_agent]
+                positions = self.reference_robot.get_position(path)
+                
+                # Check minimum distance to failed agent's start-goal line
+                min_dist = float('inf')
+                for pos in positions:
+                    # Distance to line segment from failed_start to failed_goal
+                    dist_to_start = torch.norm(pos - failed_start).item()
+                    dist_to_goal = torch.norm(pos - failed_goal).item()
+                    min_dist = min(min_dist, dist_to_start, dist_to_goal)
+                
+                # Higher score = more likely to conflict = better swap candidate
+                conflict_score = 1.0 / (min_dist + 0.1)
+            else:
+                # Use heuristic: check if paths cross
+                swap_start = self.start_state_pos_l[swap_agent]
+                swap_goal = self.goal_state_pos_l[swap_agent]
+                
+                # Simple heuristic: midpoint distance
+                failed_mid = (failed_start + failed_goal) / 2
+                swap_mid = (swap_start + swap_goal) / 2
+                mid_dist = torch.norm(failed_mid - swap_mid).item()
+                conflict_score = 1.0 / (mid_dist + 0.1)
+            
+            swap_scores.append((swap_idx, conflict_score))
+        
+        # Sort by conflict score (descending - most conflicting first)
+        swap_scores.sort(key=lambda x: -x[1])
+        
+        # Generate alternatives (best swaps first)
+        alternatives = []
+        for swap_idx, _ in swap_scores[:3]:  # Only top 3 swaps
             new_ordering = list(current_ordering)
             new_ordering[swap_idx], new_ordering[failed_idx] = \
                 new_ordering[failed_idx], new_ordering[swap_idx]
             alternatives.append(tuple(new_ordering))
 
         return alternatives
+
+    def _compute_intelligent_priority(self) -> Tuple[int, ...]:
+        """
+        Compute intelligent initial priority ordering based on heuristics.
+        
+        Strategy: "Longest path first" - agents with longer paths get HIGHER priority
+        (plan first) because they're more constrained.
+        
+        Alternative strategies:
+        - "Most central first": agents near center (more conflicts) get higher priority
+        - "Most neighbors first": agents with many nearby agents get higher priority
+        
+        Returns:
+            Tuple of agent IDs in priority order (index 0 = highest priority)
+        """
+        # Compute path difficulty score for each agent
+        scores = []
+        for i in range(self.num_agents):
+            start = self.start_state_pos_l[i]
+            goal = self.goal_state_pos_l[i]
+            
+            # Base score: straight-line distance (longer = more constrained)
+            dist = torch.norm(goal - start).item()
+            
+            # Bonus: agents passing through center are more likely to conflict
+            midpoint = (start + goal) / 2
+            center_dist = torch.norm(midpoint).item()  # Distance from origin
+            center_score = 1.0 / (center_dist + 0.1)  # Closer to center = higher score
+            
+            # Combined score (higher = plan first)
+            score = dist + 0.5 * center_score
+            scores.append((i, score))
+        
+        # Sort by score (descending - highest score = highest priority = plan first)
+        scores.sort(key=lambda x: -x[1])
+        
+        # Return agent IDs in priority order
+        ordering = tuple(agent_id for agent_id, _ in scores)
+        return ordering
 
     def _compute_heuristic(
         self,

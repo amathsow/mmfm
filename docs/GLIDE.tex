@@ -184,7 +184,7 @@ Discretizing time into $H$ steps, each trajectory is a sequence $\tau^i = \{\mat
     &\mathcal{B}(\mathbf{p}_i^t, r) \cap \mathcal{O} = \emptyset && \text{(obstacle avoidance)} \label{eq:obs_constraint} \\
     &\|\mathbf{p}_i^t - \mathbf{p}_j^t\| \geq r_c \;\; \forall i \neq j && \text{(inter-robot safety)} \label{eq:collision_constraint}
 \end{align}
-where $r_c = 2.1r$ is the collision radius.
+where $r_c > 2r$ is the collision radius ensuring a safety margin.
 The objective combines trajectory quality and data adherence:
 \begin{equation}
     \min_{\bm{\tau}} \;\; \frac{1}{N} \sum_{i=1}^{N} \Big[ \underbrace{\mathcal{C}_{\text{len}}(\tau^i) + \mathcal{C}_{\text{smooth}}(\tau^i)}_{\text{trajectory quality}} + \underbrace{\mathcal{C}_{\text{data}}(\tau^i)}_{\text{learned prior}} \Big]
@@ -281,7 +281,7 @@ The repulsion magnitude is:
     \phi(d_{ij}) = k \cdot \text{ReLU}\left(1 - \frac{d_{ij}}{R_{\text{act}}}\right)^\gamma,
     \label{eq:phi}
 \end{equation}
-where $R_{\text{act}} = 2.5 \cdot r_c$ is the activation radius and $\gamma = 2.5$ controls the falloff.
+where $R_{\text{act}} > r_c$ is the activation radius and $\gamma > 1$ controls the falloff steepness.
 The total repulsive force on robot $i$ is:
 \begin{equation}
     \mathbf{f}_i^{\text{rep}} = \sum_{j \neq i} \frac{1}{m_i} \phi(d_{ij}) \hat{\mathbf{d}}_{ij}.
@@ -294,7 +294,7 @@ To break symmetric congestion without discrete priority search, we assign each r
     m_i = m_{\min} + (m_{\max} - m_{\min}) \left( 1 - \frac{\|\mathbf{p}_i - \mathbf{g}_i\|}{\max_j \|\mathbf{p}_j - \mathbf{g}_j\| + \varepsilon} \right).
     \label{eq:dynamic_mass}
 \end{equation}
-Robots closer to their goals have higher mass and are harder to deflect ($m_{\max}/m_{\min} = 10$), while robots farther away yield more readily.
+Robots closer to their goals have higher mass and are harder to deflect, while robots farther away yield more readily.
 This creates a continuous, implicit priority that emerges naturally from physics.
 
 \paragraph{Velocity Update.}
@@ -303,7 +303,7 @@ The final velocity combines advection and repulsion:
     \mathbf{v}_i^t = \text{clip}\left( \mathbf{v}_i^{\text{adv}} + \lambda \mathbf{f}_i^{\text{rep}}, v_{\max} \right),
     \label{eq:vel_update}
 \end{equation}
-where $\lambda = 0.15$ balances task progress against collision avoidance.
+where $\lambda > 0$ balances task progress against collision avoidance.
 
 \subsection{Safety Projection}
 
