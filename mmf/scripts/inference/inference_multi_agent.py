@@ -334,7 +334,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 20
+    test_config_single_tile.num_agents = 30
     test_config_single_tile.instance_name = "test"
     test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "PaPS", "GLIDE", "GLIDE-MPC"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
@@ -363,11 +363,13 @@ if __name__ == '__main__':
         # Choose starts and goals.
         test_config_single_tile.agent_skeleton_l = [[[0, 0]]] * test_config_single_tile.num_agents
         torch.random.manual_seed(10)
+        # Option 1: Circle formation (deterministic) - HARDER TEST: agents swap through center
         test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-        get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
-        # Another option is to get random starts and goals.
+            get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
+        # Option 2: Random starts and goals
+        # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
         # get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
-        #                                  EnvDropRegion2D,
+        #                                  EnvConveyor2D,
         #                                  tensor_args,
         #                                  margin=0.2,
         #                                  obstacle_margin=0.11)

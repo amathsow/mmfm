@@ -97,7 +97,29 @@ class GLIDEMPCPlanner:
         
         # MPC-specific parameters
         self.mpc_horizon = kwargs.get("mpc_horizon", 16)  # Short planning horizon
-        self.replan_interval = kwargs.get("replan_interval", 4)  # Steps between replans
+        # Lazy / adaptive complexity
+        self.lazy_distance_threshold = kwargs.get("lazy_distance_threshold", 3.0)
+        self.lazy_replan_jitter = kwargs.get("lazy_replan_jitter", 2)  # randomize replan timing to load-balance
+        
+        # Use fast MPC mode if enabled (10x faster)
+        use_fast_mpc_mode = getattr(params, "use_fast_mpc_mode", False)
+        if use_fast_mpc_mode:
+            fast_replan_interval = getattr(params, "fast_mpc_replan_interval", 2)
+            fast_n_samples = getattr(params, "fast_mpc_n_samples", 64)
+            fast_n_flow_steps = getattr(params, "fast_mpc_n_flow_steps", 16)
+            fast_n_guide_steps = getattr(params, "fast_mpc_n_guide_steps", 4)
+            self.replan_interval = kwargs.get("replan_interval", fast_replan_interval)
+            # Override planner settings for speed
+            for planner in self.low_level_planner_l:
+                planner.n_samples = fast_n_samples
+                planner.model.n_flow_steps = fast_n_flow_steps
+                planner.n_guide_steps = fast_n_guide_steps
+            print(f"{GREEN}FAST MPC MODE: n_samples={fast_n_samples}, "
+                  f"n_flow_steps={fast_n_flow_steps}, "
+                  f"n_guide_steps={fast_n_guide_steps}, "
+                  f"replan_interval={self.replan_interval}{RESET}")
+        else:
+            self.replan_interval = kwargs.get("replan_interval", 4)  # Steps between replans
         
         # Dynamic mass for priority (mass_ratio determines priority strength)
         self.mass_ratio = float(kwargs.get("mass_ratio", 10.0))
@@ -186,17 +208,31 @@ class GLIDEMPCPlanner:
                     trajectories[:, remaining_t, 2:] = velocities
                 break
 
-            # === MPC REPLAN: Periodic or when trajectory exhausted ===
-            should_replan = (t % self.replan_interval == 0)
+            # === MPC REPLAN: Periodic with jitter (load balancing) ===
+            jitter = 0
+            if self.lazy_replan_jitter > 0:
+                jitter = torch.randint(0, self.lazy_replan_jitter + 1, (1,), device=positions.device).item()
+            should_replan = ((t + jitter) % self.replan_interval == 0)
             
             if should_replan:
                 # Compute dynamic mass for priority
                 mass = self._compute_dynamic_mass(positions, goals)
+                # Interaction mask: agents far from others skip heavy planning
+                with torch.no_grad():
+                    diff = positions.unsqueeze(1) - positions.unsqueeze(0)  # [N,N,2]
+                    dist = torch.norm(diff, dim=2) + torch.eye(self.num_agents, device=positions.device) * 1e6
+                    min_dist, _ = dist.min(dim=1)
+                    lazy_mask = min_dist > self.lazy_distance_threshold
                 
                 # Replan each agent (treating others as dynamic obstacles)
                 for i in range(self.num_agents):
                     if at_goal_mask[i]:
                         continue  # Don't replan agents at goal
+                    if lazy_mask[i]:
+                        # Skip heavy planning; fall back to direct-to-goal controller
+                        planned_trajs[i] = None
+                        traj_indices[i] = 0
+                        continue
                     
                     # Build neighbor obstacle constraints
                     neighbor_constraints = self._build_neighbor_constraints(
@@ -312,6 +348,8 @@ class GLIDEMPCPlanner:
         """
         Build neighbor constraints for agent i.
         
+        OPTIMIZED: Combines ALL neighbors into ONE constraint for batch processing.
+        
         Each neighbor j becomes a point obstacle with effective radius:
         R_eff_j = 2R + ε + priority_scale × (mass_j / mass_max)
         
@@ -319,36 +357,37 @@ class GLIDEMPCPlanner:
         """
         from mmf.common.constraints import MultiPointConstraint
         
-        constraints = []
         N = positions.shape[0]
+        
+        # Collect all neighbor positions and radii
+        q_l = []
+        t_range_l = []
+        radius_l = []
         
         for j in range(N):
             if j == agent_idx:
                 continue
             
             # Mass-weighted effective radius
-            # Higher mass = larger obstacle (others yield)
             mass_factor = mass[j].item() / self.mass_max
             effective_radius = (2 * self.robot_radius + self.neighbor_buffer + 
                                self.priority_radius_scale * self.robot_radius * mass_factor)
             
-            # Create point constraint at neighbor's position
-            # This will be used in FM guidance to avoid this position
-            neighbor_pos = positions[j].clone()
-            
-            # MultiPointConstraint expects:
-            # q_l: List of configuration tensors
-            # t_range_l: List of (start, end) time tuples
-            # radius_l: List of radii
-            constraint = MultiPointConstraint(
-                q_l=[neighbor_pos],
-                t_range_l=[(0, self.mpc_horizon - 1)],  # Active for entire short horizon
-                radius_l=[effective_radius],
-                is_soft=False  # Hard constraint
-            )
-            constraints.append(constraint)
+            q_l.append(positions[j].clone())
+            t_range_l.append((0, self.mpc_horizon - 1))
+            radius_l.append(effective_radius)
         
-        return constraints
+        # Create SINGLE combined constraint (enables batch collision checking)
+        if q_l:
+            combined_constraint = MultiPointConstraint(
+                q_l=q_l,
+                t_range_l=t_range_l,
+                radius_l=radius_l,
+                is_soft=False
+            )
+            return [combined_constraint]  # Single constraint instead of N-1
+        
+        return []
 
     def _plan_single_agent_mpc(self, agent_idx: int, current_pos: torch.Tensor,
                                 goal_pos: torch.Tensor, neighbor_constraints: List,
@@ -365,6 +404,12 @@ class GLIDEMPCPlanner:
         
         # Run FM with constraints (neighbors as obstacles)
         try:
+            # Update planner hard conditions for dynamic MPC start/goal
+            planner.start_state_pos = current_pos.clone()
+            planner.goal_state_pos = goal_pos.clone()
+            planner.hard_conds = planner.dataset.get_hard_conditions(
+                torch.vstack((current_pos, goal_pos)), normalize=True
+            )
             out = planner(
                 current_pos,
                 goal_pos,

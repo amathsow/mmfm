@@ -28,6 +28,7 @@ from pathlib import Path
 import subprocess
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import multiprocessing
+import importlib.util
 
 # Get absolute paths
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -50,41 +51,47 @@ from mmd.common.experiments.experiment_utils import *
 def run_mmd_experiment(experiment_config):
     """Run MMD experiment by calling it as a subprocess in the correct directory"""
     
+    mmd_inference_dir = os.path.join(MMD_ROOT, "scripts", "inference")
+    launch_script_path = os.path.join(mmd_inference_dir, "launch_multi_agent_experiment.py")
+    
     # Create a temporary Python script that will run in MMD's directory
     temp_script = f"""
-import sys
-import os
+    import sys
+    import os
+    import importlib.util
 
-# Run inside MMD scripts/inference directory (same behavior as running manually there)
-mmd_inference_dir = '{os.path.join(MMD_ROOT, "scripts", "inference")}'
-os.chdir(mmd_inference_dir)
+    # Run inside MMD scripts/inference directory (same behavior as running manually there)
+    mmd_inference_dir = '{mmd_inference_dir}'
+    os.chdir(mmd_inference_dir)
 
-# Add parent directories to path for imports
-sys.path.insert(0, '{os.path.join(MMD_ROOT, "scripts")}')  # For relative imports within scripts
-sys.path.insert(0, '{MMD_ROOT}')  # For mmd package imports
-sys.path.insert(0, '{MMFM_ROOT}')  # For root level imports
+    # Add parent directories to path for imports
+    sys.path.insert(0, '{os.path.join(MMD_ROOT, "scripts")}')
+    sys.path.insert(0, '{MMD_ROOT}')
+    sys.path.insert(0, '{MMFM_ROOT}')
 
-# Now we can import - using direct file import since we're in the right directory
-import launch_multi_agent_experiment
+    # Load the module directly from file path
+    spec = importlib.util.spec_from_file_location("launch_multi_agent_experiment", "{launch_script_path}")
+    launch_multi_agent_experiment = importlib.util.module_from_spec(spec)
+    sys.modules["launch_multi_agent_experiment"] = launch_multi_agent_experiment
+    spec.loader.exec_module(launch_multi_agent_experiment)
 
-# Also import the config class
-sys.path.insert(0, '{os.path.join(MMD_ROOT, "common")}')
-from mmd.common.experiments import MultiAgentPlanningExperimentConfig
+    # Import the config class
+    from mmd.common.experiments import MultiAgentPlanningExperimentConfig
 
-# Create experiment config
-experiment_config = MultiAgentPlanningExperimentConfig()
-experiment_config.num_agents_l = {experiment_config.num_agents_l}
-experiment_config.instance_name = '{experiment_config.instance_name}'
-experiment_config.stagger_start_time_dt = {experiment_config.stagger_start_time_dt}
-experiment_config.multi_agent_planner_class_l = {experiment_config.multi_agent_planner_class_l}
-experiment_config.single_agent_planner_class = '{experiment_config.single_agent_planner_class}'
-experiment_config.runtime_limit = {experiment_config.runtime_limit}
-experiment_config.num_trials_per_combination = {experiment_config.num_trials_per_combination}
-experiment_config.render_animation = {experiment_config.render_animation}
+    # Create experiment config
+    experiment_config = MultiAgentPlanningExperimentConfig()
+    experiment_config.num_agents_l = {experiment_config.num_agents_l}
+    experiment_config.instance_name = '{experiment_config.instance_name}'
+    experiment_config.stagger_start_time_dt = {experiment_config.stagger_start_time_dt}
+    experiment_config.multi_agent_planner_class_l = {experiment_config.multi_agent_planner_class_l}
+    experiment_config.single_agent_planner_class = '{experiment_config.single_agent_planner_class}'
+    experiment_config.runtime_limit = {experiment_config.runtime_limit}
+    experiment_config.num_trials_per_combination = {experiment_config.num_trials_per_combination}
+    experiment_config.render_animation = {experiment_config.render_animation}
 
-# Run the experiment
-launch_multi_agent_experiment.run_multi_agent_experiment(experiment_config)
-"""
+    # Run the experiment
+    launch_multi_agent_experiment.run_multi_agent_experiment(experiment_config)
+    """
     
     # Run as subprocess with real-time output
     print(f"Starting MMD subprocess...")
@@ -93,7 +100,7 @@ launch_multi_agent_experiment.run_multi_agent_experiment(experiment_config)
                              stderr=subprocess.STDOUT,
                              text=True,
                              bufsize=1,
-                             cwd=os.path.join(MMD_ROOT, 'scripts', 'inference'))
+                             cwd=mmd_inference_dir)
     
     # Stream output in real-time
     for line in iter(process.stdout.readline, ''):
@@ -107,10 +114,53 @@ launch_multi_agent_experiment.run_multi_agent_experiment(experiment_config)
         raise RuntimeError(f"MMD experiment failed with return code {process.returncode}")
 
 
+def _run_with_cwd(cwd, func, *args, **kwargs):
+    """Run a function with a temporary working directory."""
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(cwd)
+        return func(*args, **kwargs)
+    finally:
+        os.chdir(prev_cwd)
+
+def _load_module_from_path(module_name, file_path, extra_sys_path=None):
+    """Load a module directly from a file path."""
+    if extra_sys_path:
+        for p in extra_sys_path:
+            if p not in sys.path:
+                sys.path.insert(0, p)
+    spec = importlib.util.spec_from_file_location(module_name, file_path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _set_trial_seed(num_agents, trial_idx):
+    """Deterministic seed shared by MMD/MMF for a given trial."""
+    seed = num_agents * 1000 + trial_idx
+    try:
+        import torch
+        import numpy as np
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed(seed)
+            torch.cuda.manual_seed_all(seed)
+    except Exception:
+        pass
+    return seed
+
+
 def run_single_environment_experiment(env_config):
     """
     Run all experiments for a single environment (both MMD and MMF).
     This function is designed to be called in parallel.
+    
+    NOTE: Both MMD and MMF use the SAME seed-based scenario generation:
+    - Seed = num_agents * 1000 + trial_idx
+    - This is set in mmd.common.experiments.experiments.get_single_trial_configs_from_experiment_config()
+    - As long as both use mmd.common.experiments, they get identical scenarios
     """
     instance_name = env_config['instance_name']
     num_agents_test = env_config['num_agents_test']
@@ -135,6 +185,138 @@ def run_single_environment_experiment(env_config):
     except Exception:
         pass
     
+    # If both MMD and MMF are requested, interleave per-trial to ensure same seed order.
+    if mmd_multi_agent_planners and mmf_multi_agent_planners:
+        try:
+            import copy
+            from mmd.common.experiments import MultiAgentPlanningExperimentConfig as MMDExperimentConfig
+            from mmd.common.experiments import MultiAgentPlanningSingleTrialConfig as MMDTrialConfig
+            from mmd.common.experiments.experiment_utils import combine_and_save_results_for_experiment as combine_mmd_results
+            from mmf.common.experiments import MultiAgentPlanningExperimentConfig as MMFExperimentConfig
+            from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig as MMFTrialConfig
+            from mmf.common.experiments.experiment_utils import combine_and_save_results_for_experiment as combine_mmf_results
+            from mmd.config.mmd_experiment_configs import get_planning_problem as mmd_get_planning_problem
+            
+            mmd_inference_dir = os.path.join(MMD_ROOT, "scripts", "inference")
+            mmf_inference_dir = os.path.join(MMFM_ROOT, "mmf", "scripts", "inference")
+            mmd_inference_path = os.path.join(mmd_inference_dir, "inference_multi_agent.py")
+            mmf_inference_path = os.path.join(mmf_inference_dir, "inference_multi_agent.py")
+            
+            mmd_module = _load_module_from_path(
+                "mmd_inference_multi_agent",
+                mmd_inference_path,
+                extra_sys_path=[mmd_inference_dir, os.path.join(MMD_ROOT, "scripts"), MMD_ROOT, MMFM_ROOT],
+            )
+            mmf_module = _load_module_from_path(
+                "mmf_inference_multi_agent",
+                mmf_inference_path,
+                extra_sys_path=[mmf_inference_dir, os.path.join(MMFM_ROOT, "mmf", "scripts"), MMF_ROOT, MMFM_ROOT],
+            )
+            
+            run_mmd_trial = mmd_module.run_multi_agent_trial
+            run_mmf_trial = mmf_module.run_multi_agent_trial
+        except Exception as e:
+            results['errors'].append(f"Interleave imports failed: {e}")
+            print(f"[GPU {gpu_id}] ✗ {instance_name} interleave setup failed: {e}")
+            return results
+
+        print(f"[GPU {gpu_id}] Interleaving trials (MMD + MMF) for {instance_name}")
+
+        # Create experiment configs for aggregation
+        time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
+        mmd_experiment_config = MMDExperimentConfig()
+        mmd_experiment_config.time_str = time_str
+        mmd_experiment_config.num_agents_l = num_agents_test
+        mmd_experiment_config.instance_name = instance_name
+        mmd_experiment_config.stagger_start_time_dt = stagger_start_time_dt
+        mmd_experiment_config.multi_agent_planner_class_l = mmd_multi_agent_planners
+        mmd_experiment_config.single_agent_planner_class = "MPD"
+        mmd_experiment_config.runtime_limit = runtime_limit
+        mmd_experiment_config.num_trials_per_combination = num_trials_per_combination
+        mmd_experiment_config.render_animation = render_animation
+
+        mmf_experiment_config = MMFExperimentConfig()
+        mmf_experiment_config.time_str = time_str
+        mmf_experiment_config.num_agents_l = num_agents_test
+        mmf_experiment_config.instance_name = instance_name
+        mmf_experiment_config.stagger_start_time_dt = stagger_start_time_dt
+        mmf_experiment_config.multi_agent_planner_class_l = mmf_multi_agent_planners
+        mmf_experiment_config.single_agent_planner_class = "FlowMatching"
+        mmf_experiment_config.runtime_limit = runtime_limit
+        mmf_experiment_config.num_trials_per_combination = num_trials_per_combination
+        mmf_experiment_config.render_animation = render_animation
+
+        for num_agents in num_agents_test:
+            for trial_idx in range(num_trials_per_combination):
+                _set_trial_seed(num_agents, trial_idx)
+                start_state_pos_l, goal_state_pos_l, global_model_ids, agent_skeleton_l = \
+                    mmd_get_planning_problem(instance_name, num_agents)
+
+                # MMD trial(s) for this seed
+                for planner_name in mmd_multi_agent_planners:
+                    trial_config = MMDTrialConfig()
+                    trial_config.time_str = time_str
+                    trial_config.trial_number = trial_idx
+                    trial_config.num_agents = num_agents
+                    trial_config.stagger_start_time_dt = stagger_start_time_dt
+                    trial_config.multi_agent_planner_class = planner_name
+                    trial_config.single_agent_planner_class = "MPD"
+                    trial_config.instance_name = instance_name
+                    trial_config.runtime_limit = runtime_limit
+                    trial_config.render_animation = render_animation
+                    trial_config.start_state_pos_l = [s.clone() for s in start_state_pos_l]
+                    trial_config.goal_state_pos_l = [g.clone() for g in goal_state_pos_l]
+                    trial_config.global_model_ids = copy.deepcopy(global_model_ids)
+                    trial_config.agent_skeleton_l = copy.deepcopy(agent_skeleton_l)
+
+                    print(f"[GPU {gpu_id}] [MMD] {instance_name} | N={num_agents} | trial={trial_idx} | {planner_name}")
+                    try:
+                        _run_with_cwd(mmd_inference_dir, run_mmd_trial, trial_config)
+                    except Exception as e:
+                        results['errors'].append(f"MMD trial failed: {e}")
+
+                # MMF trial(s) for this seed
+                for planner_name in mmf_multi_agent_planners:
+                    trial_config = MMFTrialConfig()
+                    trial_config.time_str = time_str
+                    trial_config.trial_number = trial_idx
+                    trial_config.num_agents = num_agents
+                    trial_config.stagger_start_time_dt = stagger_start_time_dt
+                    trial_config.multi_agent_planner_class = planner_name
+                    trial_config.single_agent_planner_class = "FlowMatching"
+                    trial_config.instance_name = instance_name
+                    trial_config.runtime_limit = runtime_limit
+                    trial_config.render_animation = render_animation
+                    trial_config.start_state_pos_l = [s.clone() for s in start_state_pos_l]
+                    trial_config.goal_state_pos_l = [g.clone() for g in goal_state_pos_l]
+                    trial_config.global_model_ids = copy.deepcopy(global_model_ids)
+                    trial_config.agent_skeleton_l = copy.deepcopy(agent_skeleton_l)
+
+                    print(f"[GPU {gpu_id}] [MMF] {instance_name} | N={num_agents} | trial={trial_idx} | {planner_name}")
+                    try:
+                        _run_with_cwd(MMFM_ROOT, run_mmf_trial, trial_config)
+                    except Exception as e:
+                        results['errors'].append(f"MMF trial failed: {e}")
+
+        # Aggregate results for both backends
+        try:
+            _run_with_cwd(mmd_inference_dir, combine_mmd_results, mmd_experiment_config)
+            results['mmd_ok'] = True
+            print(f"[GPU {gpu_id}] ✓ {instance_name} MMD complete (interleaved)")
+        except Exception as e:
+            results['errors'].append(f"MMD aggregate failed: {e}")
+            print(f"[GPU {gpu_id}] ✗ {instance_name} MMD aggregate failed: {e}")
+
+        try:
+            _run_with_cwd(MMFM_ROOT, combine_mmf_results, mmf_experiment_config)
+            results['mmf_ok'] = True
+            print(f"[GPU {gpu_id}] ✓ {instance_name} MMF complete (interleaved)")
+        except Exception as e:
+            results['errors'].append(f"MMF aggregate failed: {e}")
+            print(f"[GPU {gpu_id}] ✗ {instance_name} MMF aggregate failed: {e}")
+
+        return results
+
     # -----------------------
     # MMD baseline: MPD + (PP, ECBS)
     # -----------------------
@@ -223,14 +405,14 @@ if __name__ == "__main__":
     if args.test:
         # Test mode: minimal settings for quick verification
         runtime_limit = 60 * 10  # 10 minutes
-        num_trials_per_combination = 1  # Just 1 trial
-        render_animation = True  # Render to verify visually
-        # Use Circle pattern for consistent, reproducible testing (same as direct runs)
-        experiment_instance_names = ["EnvConveyor2DRobotPlanarDiskCircle"]
-        num_agents_test = [10, 15, 20]  # 10 agents for meaningful test
+        num_trials_per_combination = 10  # Just 1 trial
+        render_animation = False  # Disable GIF for faster comparison runs
+        # Use Random pattern for easier test (agents spread out)
+        experiment_instance_names = ["EnvConveyor2DRobotPlanarDiskRandom"]
+        num_agents_test = [5, 10, 15, 20, 25]  # 10 agents for meaningful test
         # Test with subset of planners
-        mmf_multi_agent_planners = ["GLIDE", "PP"]  # Test GLIDE variants vs PP
-        mmd_multi_agent_planners = ["PP"]  # Quick MMD baseline
+        mmf_multi_agent_planners = ["GLIDE"]  # Test GLIDE variants vs PP
+        mmd_multi_agent_planners = ["ECBS"]  # Quick MMD baseline
         print("=" * 60)
         print("    TEST MODE - Quick verification")
         print(f"   Environments: {experiment_instance_names}")
@@ -241,7 +423,7 @@ if __name__ == "__main__":
     else:
         # Full experiment settings
         runtime_limit = 60 * 10  # 10 minutes per trial
-        num_trials_per_combination = 5 
+        num_trials_per_combination = 4 
         render_animation = False
         experiment_instance_names = [
             "EnvEmpty2DRobotPlanarDiskRandom",
@@ -249,16 +431,16 @@ if __name__ == "__main__":
             "EnvConveyor2DRobotPlanarDiskRandom",
             "EnvDropRegion2DRobotPlanarDiskRandom",
         ]
-        num_agents_test = [5, 10, 15, 20]
+        num_agents_test = [5, 10, 15, 20, 25]
         
         # Full planner suites
         # MMF: Flow Matching based planners
-        mmf_multi_agent_planners = ["GLIDE", "PP"]
+        mmf_multi_agent_planners = ["GLIDE"]
         # MMD: Diffusion (MPD) based planners  
-        mmd_multi_agent_planners = ["PP", "ECBS"]
+        mmd_multi_agent_planners = ["ECBS"]
         
         print("=" * 60)
-        print("🚀 FULL EXPERIMENT MODE")
+        print(" FULL EXPERIMENT MODE")
         print("=" * 60)
     
     # Override with command line arguments if provided
@@ -311,7 +493,7 @@ if __name__ == "__main__":
     
     if args.parallel > 1:
         # Parallel execution using ThreadPoolExecutor (better for subprocess-based work)
-        print(f"🚀 Running {len(env_configs)} environments in parallel (max {args.parallel} workers)...\n")
+        print(f" Running {len(env_configs)} environments in parallel (max {args.parallel} workers)...\n")
         
         with ThreadPoolExecutor(max_workers=args.parallel) as executor:
             futures = {executor.submit(run_single_environment_experiment, cfg): cfg['instance_name'] 

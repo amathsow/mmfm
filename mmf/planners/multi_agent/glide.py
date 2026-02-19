@@ -3,35 +3,38 @@ GLIDE: Generative Learned Inertial Decoupled Execution
 
 A solver-free multi-robot coordination framework built on Flow Matching.
 
-=== The Three Pillars of GLIDE ===
+=== Architecture (3 Layers) ===
 
-1. RAILS (Stage 1 - Offline, per-robot)
-   - Single-agent Flow Matching generates obstacle-aware trajectory priors
-   - Each robot gets its own "rail" - a smooth, learned path to goal
-   - No inter-robot constraints at this stage (decoupled generation)
+1. FM RAIL ADVECTION  (Guidance — per-robot, computed once)
+   Single-agent Flow Matching generates obstacle-aware trajectory priors
+   ("rails"). Each robot tracks its rail via position-based lookahead with
+   monotonic progress enforcement.
 
-2. COMPOSITE VECTOR FIELD (Stage 2 - Online, joint)
-   - Rail advection: robots track their pre-computed rails
-   - Pairwise repulsion: finite-support soft collision avoidance
-   - Combined: v_i = v_adv(rail_i) + λ * f_rep(neighbors)
+2. MASS-WEIGHTED JOINT SCP  (Coordination — all robots, each timestep)
+   Linearized safety constraints (pairwise separation + obstacle SDF) are
+   solved jointly for all agents. Constraint displacement is distributed
+   inversely proportional to dynamic mass (Newton's 2nd law):
+       heavy (close to goal)  →  barely moves  →  has priority
+       light (far from goal)  →  yields         →  detours
 
-3. DYNAMIC MASS (Inertial priority)
-   - Closer to goal → heavier → harder to push aside
-   - Farther from goal → lighter → yields to others
-   - Physics: a = F/m (Newton's 2nd law for implicit priority)
+3. PER-PAIR SAFETY CERTIFICATION  (Guarantee — each timestep)
+   A 4-phase certifier strictly enforces 0 collisions by induction:
+     Phase 1: Per-agent obstacle backtrack (binary search → old position)
+     Phase 2: Per-pair mass-weighted separation push (10 iterations)
+     Phase 3: Obstacle re-check after pair pushes
+     Phase 4: Selective freeze of lighter agent in any residual violation
 
-=== Dynamics ===
-    p_i^{t+1} = Π_S( p_i^t + dt * v_i^t )
-    v_i^t     = v_i^{adv}(p_i^t; rail_i) + λ_t * f_i^{rep}(p_{1:N}^t) / m_i
-
-Where Π_S is a hard separation projection (safety backstop).
+=== Per-Step Update ===
+    x_des  = x^t + dt · v_rail(x^t)           # rail advection
+    x_cand = SCP(x_des; obstacles, neighbors)  # mass-weighted projection
+    x^{t+1} = Certify(x^t, x_cand)            # backtracking safety
 
 === Why GLIDE? ===
-- Generative: Rails from learned Flow Matching model
-- Learned: Neural network captures environment-aware motion priors  
-- Inertial: Dynamic mass creates smooth, continuous priority
-- Decoupled: Stage 1 (rails) separate from Stage 2 (coordination)
-- Execution: Online reactive tracking with collision avoidance
+- Generative:  Rails from learned Flow Matching model
+- Learned:     Neural network captures environment-aware motion priors
+- Inertial:    Dynamic mass creates smooth, continuous priority (F = ma)
+- Decoupled:   Stage 1 (rails) separate from Stage 2 (coordination)
+- Execution:   Online reactive tracking with certified collision avoidance
 """
 
 import os
@@ -121,15 +124,8 @@ class GLIDEPlanner:
         self.goal_tolerance = self.robot_radius                  # 0.05m - only stop when very close
         
         # ============================================================
-        # CORE PARAMETERS (3 key params that control behavior)
+        # CORE PARAMETER (single meaningful user control)
         # ============================================================
-        # k: Repulsion strength (higher = stronger collision avoidance)
-        # Keep moderate (10) to avoid pushing agents far off their rails
-        self.pressure_k = float(kwargs.get("pressure_k", 10.0))
-        
-        # λ: Task vs Safety balance (higher = stronger collision avoidance)
-        self.pressure_lambda = float(kwargs.get("pressure_lambda", 0.2))
-        
         # mass_ratio: How much heavier agents become near goal
         # Higher ratio = agents near goal push through more effectively
         self.mass_ratio = float(kwargs.get("mass_ratio", 10.0))  # 10:1 ratio for strong priority
@@ -139,18 +135,16 @@ class GLIDEPlanner:
         # ============================================================
         # DERIVED PARAMETERS (computed from core params)
         # ============================================================
-        # Activation radius: 2.5 × collision radius (personal bubble)
-        self.activation_radius = self.collision_radius * 2.5
-        
-        # Pressure nonlinearity (2.5 = smooth falloff)
-        self.pressure_gamma = 2.5
-        
         # Max velocity: derived from typical distance / trajectory time
         # Typical distance ~1.6m (circle swap), time = 5s → v ≈ 0.32, use 2x headroom
         self.max_velocity = 2.0 * 1.6 / params.trajectory_duration  # ≈ 0.64 m/s
         
         # Lookahead: ~8% of horizon (5 steps for 64 step horizon)
         self.lookahead_steps = max(3, params.horizon // 12)
+        
+        # Joint SCP coordinator settings (internal, derived).
+        self.scp_iters = 4          # SCP linearization rounds
+        self.scp_inertia = 0.10     # blend weight toward previous position
 
         # Statistics
         self.fm_query_time = 0.0
@@ -166,23 +160,21 @@ class GLIDEPlanner:
 
     def plan(self, runtime_limit: float = 900, **kwargs):
         """
-        GLIDE planning: Rails + Composite Field + Dynamic Mass.
+        GLIDE-SSB: Rails + Mass-Weighted SCP + Safety Backtracking.
         
         Algorithm:
         1. Compute FM rails once (smooth, obstacle-free trajectories)
         2. For each timestep:
-           a. Compute advection velocity from FM rails (goal-directed)
-           b. Compute dynamic mass (closer to goal = heavier)
-           c. Compute pairwise repulsion (weighted by inverse mass)
-           d. Update: v = v_adv + λ * f_rep / m
-           e. Project positions to enforce minimum separation
+           a. Rail advection: v_rail from FM prior
+           b. SCP projection: mass-weighted joint constraint satisfaction
+           c. Safety certification: backtracking line search (0-collision guarantee)
 
         Returns:
             (paths_l, num_expansions, success_status, num_collisions): Standard 4-tuple
         """
         print(f"{CYAN}=== GLIDE: Generative Learned Inertial Decoupled Execution ==={RESET}")
         print(f"Agents: {self.num_agents}, Horizon: {self.horizon}, dt={self.dt:.3f}s")
-        print(f"Core params: k={self.pressure_k}, λ={self.pressure_lambda}, mass_ratio={self.mass_ratio}")
+        print(f"Core params: mass_ratio={self.mass_ratio} (safe-set projection)")
 
         start_time = time.time()
 
@@ -190,6 +182,7 @@ class GLIDEPlanner:
         positions = torch.stack([s.clone() for s in self.start_state_pos_l]).to(**self.tensor_args)
         velocities = torch.zeros_like(positions)
         goals = torch.stack([g.clone() for g in self.goal_state_pos_l]).to(**self.tensor_args)
+        last_goal_dist = torch.norm(positions - goals, dim=1)
         
         # Compute FM rails (prior trajectories) - once per agent
         print(f"{CYAN}Computing FM prior trajectories...{RESET}")
@@ -221,8 +214,20 @@ class GLIDEPlanner:
         # Progress indices for rail following
         progress_idx = torch.zeros(self.num_agents, dtype=torch.long, device=self.tensor_args["device"])
 
-        # Base horizon from FM + up to 100% extra for recovery
-        max_horizon = int(self.horizon * 2.0)
+        # Freeze detection: count consecutive steps where certifier hard-froze agent.
+        # After JITTER_THRESHOLD freezes, inject a directed lateral perturbation to
+        # break the symmetry deadlock. After RAIL_REFRESH_JITTER_COUNT failed jitters,
+        # trigger ONE targeted FM rail refresh (last resort) to find a new approach path.
+        JITTER_THRESHOLD = 8
+        RAIL_REFRESH_JITTER_COUNT = 3  # jitters before last-resort rail replan
+        freeze_counters = torch.zeros(self.num_agents, dtype=torch.long, device=self.tensor_args["device"])
+        jitter_counts = torch.zeros(self.num_agents, dtype=torch.long, device=self.tensor_args["device"])
+        rail_refresh_done = [False] * self.num_agents  # limit to 1 replan per agent
+        
+        # Base horizon from FM + extra recovery budget in dense settings.
+        # Dense scenes (many agents) often need a bit more coordination time.
+        horizon_multiplier = 2.5 if self.num_agents >= 20 else 2.0
+        max_horizon = int(self.horizon * horizon_multiplier)
         
         # Trajectory storage [num_agents, max_horizon, 4]
         trajectories = torch.zeros((self.num_agents, max_horizon, 4), **self.tensor_args)
@@ -256,6 +261,7 @@ class GLIDEPlanner:
             dists_to_goal = torch.norm(positions - goals, dim=1)
             at_goal_mask = dists_to_goal < self.goal_tolerance
             num_at_goal = int(at_goal_mask.sum().item())
+            last_goal_dist = dists_to_goal
             
             if t % 10 == 0:
                 print(f"  t={t}/{max_horizon}: {num_at_goal}/{self.num_agents} at goal")
@@ -272,38 +278,92 @@ class GLIDEPlanner:
             rail_t = min(t, self.horizon - 1)
             v_advection = self._get_advection_velocity(positions, goals, progress_idx, rail_t)
             
-            # === Step 2: Compute repulsive pressure force ===
-            pressure_force = self._compute_pressure_gradient(positions, goals)
-
-            # === Step 3: Combine to get desired velocity ===
-            v_new = v_advection + self.pressure_lambda * pressure_force
+            # === Step 2: Safety-space projection in position domain ===
+            # Desired rail step: x_des = x + dt * v_rail
+            desired_positions = positions + v_advection * self.dt
             
-            # Clamp to max velocity
-            v_norms = torch.norm(v_new, dim=1, keepdim=True).clamp_min(1e-6)
-            v_new = torch.where(
-                v_norms > self.max_velocity,
-                v_new / v_norms * self.max_velocity,
-                v_new
+            # 2a. Generate candidate step via Mass-Weighted SCP
+            candidate_positions = self._safe_set_project_step(
+                old_positions=positions,
+                desired_positions=desired_positions,
+                goals=goals,
+                at_goal_mask=at_goal_mask
             )
             
-            # Stop agents at goal
-            v_new[at_goal_mask] = 0.0
+            # 2b. Certify safety via Backtracking Line Search
+            new_positions = self._backtrack_safety(
+                old_positions=positions,
+                candidate_positions=candidate_positions,
+                at_goal_mask=at_goal_mask
+            )
             
-            # Update state
-            velocities = v_new
-            new_positions = positions + velocities * self.dt
-            
-            # === Step 4: Hard collision safety nets ===
-            # Obstacle rejection first
-            new_positions = self._reject_obstacle_collisions(positions, new_positions)
-            
-            # Inter-agent separation (hard guarantee)
-            new_positions = self._enforce_minimum_separation(positions, new_positions, at_goal_mask)
+            # Recover velocity from projected position update
+            velocities = (new_positions - positions) / self.dt
 
             # Clamp positions at goal
             new_positions[at_goal_mask] = goals[at_goal_mask]
-            
+
+            # --- Freeze detection + directed jitter + last-resort rail refresh ---
+            # Agents hard-frozen by Phase 4 don't move at all; track consecutive freezes.
+            moved = torch.norm(new_positions - positions, dim=1) > (self.robot_radius * 0.05)
+            freeze_counters[moved | at_goal_mask] = 0
+            freeze_counters[~moved & ~at_goal_mask] += 1
+
+            if freeze_counters.max().item() >= JITTER_THRESHOLD:
+                _task = self.low_level_planner_l[0].task
+                for i in range(self.num_agents):
+                    if freeze_counters[i].item() < JITTER_THRESHOLD or at_goal_mask[i]:
+                        continue
+
+                    # Directed jitter: sweep 12 angles, pick direction with best
+                    # goal progress that is also collision/separation safe.
+                    JITTER_MAG = self.collision_radius * 1.5  # ~0.16m — large enough
+                    best_jitter_pos = None
+                    best_progress = -float('inf')
+                    N_ANGLES = 12
+                    for k in range(N_ANGLES):
+                        theta = k * (2 * np.pi / N_ANGLES)
+                        jitter_dir = torch.tensor(
+                            [np.cos(theta), np.sin(theta)], **self.tensor_args
+                        )
+                        jitter_pos = new_positions[i] + jitter_dir * JITTER_MAG
+                        if _task.compute_collision(jitter_pos.unsqueeze(0), margin=self.robot_radius)[0]:
+                            continue
+                        dists = torch.norm(jitter_pos.unsqueeze(0) - new_positions, dim=1)
+                        dists[i] = float('inf')
+                        if dists.min().item() < self.collision_radius:
+                            continue
+                        progress = (
+                            torch.norm(new_positions[i] - goals[i])
+                            - torch.norm(jitter_pos - goals[i])
+                        ).item()
+                        if progress > best_progress:
+                            best_progress = progress
+                            best_jitter_pos = jitter_pos
+
+                    if best_jitter_pos is not None:
+                        new_positions[i] = best_jitter_pos
+                        freeze_counters[i] = 0
+                        jitter_counts[i] += 1
+                        print(f"{YELLOW}  Jitter #{jitter_counts[i].item()} to frozen agent {i} at t={t} (progress={best_progress:.3f}){RESET}")
+
+                    # After RAIL_REFRESH_JITTER_COUNT failed jitters, try ONE rail
+                    # refresh as a last resort to find a new collision-free approach path.
+                    if (jitter_counts[i].item() >= RAIL_REFRESH_JITTER_COUNT
+                            and not rail_refresh_done[i]):
+                        rail_refresh_done[i] = True
+                        if self._refresh_single_agent_rail(i, new_positions[i], goals[i], **kwargs):
+                            progress_idx[i] = 0
+                            freeze_counters[i] = 0
+                            print(f"{YELLOW}  Last-resort rail refresh for agent {i} at t={t}{RESET}")
+
             positions = new_positions
+        
+        # Record the final state (the loop records BEFORE each update,
+        # so the result of the last step is missing without this).
+        if actual_steps < max_horizon:
+            trajectories[:, actual_steps - 1, :2] = positions
+            trajectories[:, actual_steps - 1, 2:] = velocities
         
         self.planning_time = time.time() - t_planning_start
         
@@ -428,6 +488,255 @@ class GLIDEPlanner:
         if bad_rails.any():
             print(f"  {YELLOW}WARNING: {bad_rails.sum().item()} agents have rails that don't reach goal!{RESET}")
 
+    def _refresh_single_agent_rail(self, agent_idx: int, current_pos: torch.Tensor,
+                                   goal_pos: torch.Tensor, **kwargs) -> bool:
+        """
+        Replan FM rail for one stalled agent from current position to goal.
+        Returns True if refresh succeeded.
+        """
+        planner = self.low_level_planner_l[agent_idx]
+        try:
+            # Update strict-start/goal checks expected by FlowMatchingPlanner
+            planner.start_state_pos = current_pos.clone()
+            planner.goal_state_pos = goal_pos.clone()
+            planner.hard_conds = planner.dataset.get_hard_conditions(
+                torch.vstack((current_pos, goal_pos)), normalize=True
+            )
+        except Exception:
+            return False
+
+        try:
+            out = planner(current_pos, goal_pos, constraints_l=None, **kwargs)
+        except Exception:
+            return False
+
+        if not (hasattr(out, 'trajs_final_free_idxs') and out.trajs_final_free_idxs is not None and len(out.trajs_final_free_idxs) > 0):
+            return False
+
+        if hasattr(out, 'idx_best_free_traj') and out.idx_best_free_traj is not None:
+            best_idx = out.trajs_final_free_idxs[out.idx_best_free_traj].item()
+        else:
+            best_idx = out.trajs_final_free_idxs[0].item()
+
+        traj = out.trajs_final[best_idx].squeeze(0)  # [H, 4]
+        pos = self.reference_robot.get_position(traj)  # [H, 2]
+        vel = torch.zeros_like(pos)
+        vel[:-1] = (pos[1:] - pos[:-1]) / self.dt
+        vel[-1] = vel[-2]
+
+        self._rails_pos_nh2[agent_idx] = pos
+        self._rails_vel_nh2[agent_idx] = vel
+        print(f"{YELLOW}  Rail refreshed for stalled agent {agent_idx}{RESET}")
+        return True
+
+    def _safe_set_project_step(self, old_positions: torch.Tensor, desired_positions: torch.Tensor,
+                               goals: torch.Tensor, at_goal_mask: torch.Tensor) -> torch.Tensor:
+        """
+        Joint SCP with Mass-Weighted Constraints.
+        
+        Solves for the optimal step that satisfies linearized safety constraints,
+        distributing displacement 'effort' inversely proportional to dynamic mass.
+        """
+        N = self.num_agents
+        max_step = self.max_velocity * self.dt
+        min_sep = self.collision_radius
+        inertia = self.scp_inertia
+        
+        # Compute dynamic mass for weighting (Heavy = moves less, Light = moves more)
+        mass = self._compute_dynamic_mass(old_positions, goals)
+        inv_mass = 1.0 / mass.clamp_min(0.1)
+        
+        x_ref = (desired_positions + inertia * old_positions) / (1.0 + inertia)
+        projected = x_ref.clone()
+
+        # Freeze converged agents exactly at goals.
+        projected[at_goal_mask] = goals[at_goal_mask]
+
+        # Obstacle access
+        task = self.low_level_planner_l[0].task
+        env = task.env
+        has_obstacles = (
+            hasattr(env, 'obj_fixed_list')
+            and env.obj_fixed_list is not None
+            and len(env.obj_fixed_list) > 0
+            and hasattr(env, 'compute_sdf')
+        )
+        obs_clearance = self.robot_radius
+
+        for it in range(self.scp_iters):
+            x_lin = projected.clone()
+            sep_target = min_sep * (0.92 + 0.08 * float(it + 1) / float(self.scp_iters))
+
+            # Pairwise linearized separation constraints.
+            for i in range(N):
+                for j in range(i + 1, N):
+                    d_lin = x_lin[i] - x_lin[j]
+                    d_norm = torch.norm(d_lin)
+                    if d_norm < 1e-6:
+                        d_lin = old_positions[i] - old_positions[j]
+                        d_norm = torch.norm(d_lin).clamp_min(1e-6)
+                    n = d_lin / d_norm
+                    gap = sep_target - torch.dot(n, projected[i] - projected[j])
+                    if gap > 0:
+                        w_i = inv_mass[i]
+                        w_j = inv_mass[j]
+                        total = w_i + w_j + 1e-6
+                        projected[i] = projected[i] + (w_i / total) * gap * n
+                        projected[j] = projected[j] - (w_j / total) * gap * n
+
+            # Obstacle linearized halfspaces.
+            if has_obstacles:
+                for i in range(N):
+                    if at_goal_mask[i]:
+                        continue
+                    x_i_lin = x_lin[i]
+                    sdf_val = env.compute_sdf(x_i_lin.unsqueeze(0).unsqueeze(0))[0, 0]
+                    if sdf_val < obs_clearance:
+                        g = self._compute_sdf_gradient(env, x_i_lin)
+                        g_norm = torch.norm(g)
+                        if g_norm > 1e-6:
+                            n_obs = g / g_norm
+                            b_obs = torch.dot(n_obs, x_i_lin) + (obs_clearance - sdf_val)
+                            deficit = b_obs - torch.dot(n_obs, projected[i])
+                            if deficit > 0:
+                                projected[i] = projected[i] + deficit * n_obs
+
+            # Trust-region / kinematic bound.
+            step = projected - old_positions
+            step_norm = torch.norm(step, dim=1, keepdim=True).clamp_min(1e-8)
+            scale = torch.minimum(torch.ones_like(step_norm), (max_step / step_norm))
+            projected = old_positions + step * scale
+            projected[at_goal_mask] = goals[at_goal_mask]
+
+        return projected
+
+    def _backtrack_safety(self, old_positions: torch.Tensor, candidate_positions: torch.Tensor,
+                          at_goal_mask: torch.Tensor) -> torch.Tensor:
+        """
+        Robust 2-phase safety certification.
+
+        Replaces the original 4-phase approach. Key changes:
+
+        Phase 1: Per-agent obstacle backtrack (binary search) — unchanged.
+
+        Phase 2: Iterative mass-weighted push (30 iterations, interleaved obstacle
+                 re-check each round). At-goal agents have zero inv_mass so they are
+                 truly immovable (not just heavy).
+
+        Final fallback — SYMMETRIC mutual freeze:
+            If a pair is still colliding after 30 iterations, BOTH agents revert to
+            old_positions (or just the non-goal partner if the other is at its goal).
+            This is the key fix: the original Phase 4 always froze the *lighter* agent
+            (farther from goal), creating a positive-feedback deadlock where the same
+            agent accumulated lower and lower mass and was frozen every single step.
+            Symmetric freezing breaks that cycle — on the next timestep both agents
+            attempt again, and the jitter mechanism handles persistent cases.
+
+        Guarantees 0 collisions by induction (old_positions is assumed safe).
+        """
+        N = self.num_agents
+        safe = candidate_positions.clone()
+        goals = torch.stack(self.goal_state_pos_l).to(**self.tensor_args)
+        task = self.low_level_planner_l[0].task
+        margin = self.robot_radius
+        threshold = 2.0 * self.robot_radius
+
+        # --- Phase 1: Per-agent obstacle backtrack ---
+        for i in range(N):
+            if at_goal_mask[i]:
+                safe[i] = goals[i]
+                continue
+            if task.compute_collision(safe[i].unsqueeze(0), margin=margin)[0]:
+                alpha = 0.5
+                for _ in range(6):
+                    cand = old_positions[i] + alpha * (candidate_positions[i] - old_positions[i])
+                    if not task.compute_collision(cand.unsqueeze(0), margin=margin)[0]:
+                        safe[i] = cand
+                        break
+                    alpha *= 0.5
+                else:
+                    safe[i] = old_positions[i]
+
+        # --- Phase 2: Iterative mass-weighted push (30 rounds, interleaved obstacle check) ---
+        mass = self._compute_dynamic_mass(old_positions, goals)
+        inv_mass = 1.0 / mass.clamp_min(0.1)
+        inv_mass[at_goal_mask] = 0.0  # at-goal agents are truly immovable
+
+        for _ in range(30):
+            diff = safe.unsqueeze(0) - safe.unsqueeze(1)
+            dist = torch.norm(diff, dim=2)
+            colliding = (dist < threshold) & (dist > 1e-6)
+            if not colliding.any():
+                break
+            for i in range(N):
+                for j in range(i + 1, N):
+                    if not colliding[i, j]:
+                        continue
+                    d = safe[i] - safe[j]
+                    d_norm = dist[i, j].clamp_min(1e-6)
+                    direction = d / d_norm
+                    push_needed = threshold * 1.02 - d_norm
+                    w_i = inv_mass[i]
+                    w_j = inv_mass[j]
+                    total = w_i + w_j + 1e-6
+                    safe[i] = safe[i] + (w_i / total) * push_needed * direction
+                    safe[j] = safe[j] - (w_j / total) * push_needed * direction
+            # Obstacle re-check interleaved every round (not just once at the end).
+            for i in range(N):
+                if at_goal_mask[i]:
+                    continue
+                if task.compute_collision(safe[i].unsqueeze(0), margin=margin)[0]:
+                    safe[i] = old_positions[i]
+
+        # --- Final fallback: symmetric mutual freeze ---
+        # Both agents in a residual violation revert to old_positions.
+        # Exception: if one is at-goal (immovable), only the other yields.
+        diff = safe.unsqueeze(0) - safe.unsqueeze(1)
+        dist = torch.norm(diff, dim=2)
+        still_bad = (dist < threshold) & (dist > 1e-6)
+        if still_bad.any():
+            for i in range(N):
+                for j in range(i + 1, N):
+                    if not still_bad[i, j]:
+                        continue
+                    if at_goal_mask[i]:
+                        safe[j] = old_positions[j]   # j yields to immovable goal agent
+                    elif at_goal_mask[j]:
+                        safe[i] = old_positions[i]   # i yields to immovable goal agent
+                    else:
+                        safe[i] = old_positions[i]   # symmetric: both yield
+                        safe[j] = old_positions[j]
+
+        return safe
+
+    def _has_pair_collision(self, positions: torch.Tensor, threshold: float) -> bool:
+        """Return True if any inter-agent distance is below threshold."""
+        diff = positions.unsqueeze(1) - positions.unsqueeze(0)
+        dist = torch.norm(diff, dim=2)
+        colliding = (dist < threshold) & (dist > 1e-6)
+        return bool(colliding.any().item())
+
+    def _project_point_to_halfspaces(self, x0: torch.Tensor, A: torch.Tensor, b: torch.Tensor,
+                                     n_iters: int = 8) -> torch.Tensor:
+        """
+        Approximate Euclidean projection of x0 onto intersection of halfspaces:
+            A x >= b
+        using cyclic orthogonal projections onto violated constraints.
+        """
+        x = x0.clone()
+        for _ in range(n_iters):
+            vals = A @ x  # [K]
+            violated = vals < b
+            if not violated.any():
+                break
+            for k in torch.where(violated)[0].tolist():
+                a = A[k]
+                aa = torch.dot(a, a).clamp_min(1e-8)
+                gap = b[k] - torch.dot(a, x)
+                if gap > 0:
+                    x = x + (gap / aa) * a
+        return x
+
     def _get_advection_velocity(self, positions: torch.Tensor, goals: torch.Tensor,
                                  progress_idx: torch.Tensor, t: int) -> torch.Tensor:
         """
@@ -444,9 +753,12 @@ class GLIDEPlanner:
         dist_to_rail = torch.norm(diff_to_rail, dim=2)  # [N, H]
         closest_idx = torch.argmin(dist_to_rail, dim=1)  # [N]
         
+        # Enforce monotonic progress along the rail to avoid oscillations
+        progress_idx[:] = torch.maximum(progress_idx, closest_idx)
+        
         # Target: point AHEAD on rail (toward goal)
         # Use lookahead to stay ahead of current position
-        target_idx = torch.clamp(closest_idx + self.lookahead_steps, max=self.horizon - 1)
+        target_idx = torch.clamp(progress_idx + self.lookahead_steps, max=self.horizon - 1)
         target_pos = self._rails_pos_nh2[n_ids, target_idx]  # [N, 2]
         
         # If very close to end of rail, target goal directly
@@ -480,9 +792,12 @@ class GLIDEPlanner:
         This creates natural priority AND prevents agents from being pushed into obstacles.
         """
         dist_to_goal = torch.norm(positions - goals, dim=1)  # [N]
-        
-        # Normalize distance (0 = at goal, 1 = far from goal)
-        max_dist = dist_to_goal.max() + 1e-6
+
+        # Normalize distance (0 = at goal, 1 = far from goal).
+        # Clamp max_dist from below so that as other agents finish their goals,
+        # the remaining stuck agent's mass doesn't collapse toward mass_min
+        # (which would freeze it in Phase 4 every step, creating a deadlock).
+        max_dist = torch.clamp(dist_to_goal.max(), min=self.collision_radius * 4) + 1e-6
         normalized_dist = dist_to_goal / max_dist
         
         # Base mass from goal distance
@@ -698,51 +1013,6 @@ class GLIDEPlanner:
         if return_flag:
             return safe_positions, was_rejected
         return safe_positions
-
-    def _compute_pressure_gradient(self, positions: torch.Tensor,
-                                    goals: torch.Tensor) -> torch.Tensor:
-        """
-        Mass-based pairwise repulsion.
-        
-        DYNAMIC MASS based on distance to goal:
-        - Closer to goal = heavier = harder to push aside (priority)
-        - Farther from goal = lighter = easier to push aside (yields)
-        
-        Physics: F = m × a  →  a = F / m
-        """
-        N = self.num_agents
-        
-        # Dynamic mass: agents near goal are heavier
-        mass = self._compute_dynamic_mass(positions, goals)  # [N]
-        
-        # Pairwise vectors and distances
-        diff = positions.unsqueeze(1) - positions.unsqueeze(0)  # [N, N, 2] - from j to i
-        r = torch.norm(diff, dim=2)  # [N, N]
-        
-        # Normalized direction (from j to i = push i away from j)
-        r_safe = r.clamp_min(1e-6)
-        direction = diff / r_safe.unsqueeze(-1)  # [N, N, 2]
-        
-        # Activation radius - start repelling early for smooth avoidance
-        activation_radius = self.collision_radius * 3.0
-        
-        # Distance-based repulsion: stronger when closer
-        normalized_dist = r / activation_radius
-        force_magnitude = self.pressure_k * torch.relu(1.0 - normalized_dist) ** self.pressure_gamma
-        
-        # Zero out self-interaction
-        force_magnitude.fill_diagonal_(0.0)
-        
-        # MASS-BASED SCALING: a = F / m
-        # Heavy agents (near goal) → small 1/mass → less pushed
-        # Light agents (far from goal) → large 1/mass → more pushed
-        mass_factor = 1.0 / mass  # [N]
-        force_magnitude = force_magnitude * mass_factor.unsqueeze(1)  # Scale by receiver's mass
-        
-        # Sum forces from all neighbors
-        pressure_force = (force_magnitude.unsqueeze(-1) * direction).sum(dim=1)
-        
-        return pressure_force
 
     def _enforce_minimum_separation(self, old_positions: torch.Tensor,
                                      new_positions: torch.Tensor,

@@ -1,9 +1,0 @@
-pressure_k,pressure_lambda,mass_ratio,collision_factor,pressure_gamma,lookahead,env,agents,trial,collisions,goals,success,time
-10,0.15,10,2.4,2.5,5,EnvConveyor2D,20,1,1,19/20,False,96.437376611
-10,0.15,10,2.4,2.5,5,EnvConveyor2D,20,2,1,19/20,False,108.503843066
-10,0.25,10,2.4,2.5,5,EnvConveyor2D,20,1,0,18/20,False,97.850864096
-10,0.25,10,2.4,2.5,5,EnvConveyor2D,20,2,0,18/20,False,105.525004633
-15,0.15,10,2.4,2.5,5,EnvConveyor2D,20,1,0,18/20,False,102.534294114
-15,0.15,10,2.4,2.5,5,EnvConveyor2D,20,2,0,18/20,False,102.098250832
-15,0.25,10,2.4,2.5,5,EnvConveyor2D,20,1,0,19/20,False,100.560942047
-15,0.25,10,2.4,2.5,5,EnvConveyor2D,20,2,0,19/20,False,110.647372998
