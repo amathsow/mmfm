@@ -426,12 +426,11 @@ if __name__ == "__main__":
         num_trials_per_combination = 4 
         render_animation = False
         experiment_instance_names = [
-            "EnvEmpty2DRobotPlanarDiskRandom",
-            "EnvHighways2DRobotPlanarDiskRandom",
-            "EnvConveyor2DRobotPlanarDiskRandom",
-            "EnvDropRegion2DRobotPlanarDiskRandom",
+            "EnvEmpty2DRobotPlanarDiskCircle",
+            "EnvHighways2DRobotPlanarDiskSmallCircle",
+            "EnvConveyor2DRobotPlanarDiskCircle"
         ]
-        num_agents_test = [5, 10, 15, 20, 25]
+        num_agents_test = [5, 10, 15, 20, 25, 30]
         
         # Full planner suites
         # MMF: Flow Matching based planners
