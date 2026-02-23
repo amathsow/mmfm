@@ -436,7 +436,7 @@ if __name__ == "__main__":
         # MMF: Flow Matching based planners
         mmf_multi_agent_planners = ["GLIDE"]
         # MMD: Diffusion (MPD) based planners  
-        mmd_multi_agent_planners = ["ECBS"]
+        mmd_multi_agent_planners = ["ECBS,PP"]
         
         print("=" * 60)
         print(" FULL EXPERIMENT MODE")

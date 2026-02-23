@@ -4,6 +4,9 @@
 # Exclude the entire MMD folder (separate repository)
 mmd/
 
+# ===== Documentation =====
+docs/
+
 # ===== Data and Models =====
 # Training data and trajectories
 data_trajectories/

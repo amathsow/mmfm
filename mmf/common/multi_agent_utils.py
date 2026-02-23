@@ -81,16 +81,23 @@ def is_multi_agent_start_goal_states_valid(reference_robot,
         print('Goal states are in collision.')
         print("The collision matrix is", goals_collision_matrix)
         return False
-    starts_world_collisions = reference_task.compute_collision(torch.stack(start_state_pos_l))
-    if torch.any(starts_world_collisions):
-        print('Start states are in collision with the world.')
-        print("The collision matrix is", starts_world_collisions)
-        return False
-    goals_world_collisions = reference_task.compute_collision(torch.stack(goal_state_pos_l))
-    if torch.any(goals_world_collisions):
-        print('Goal states are in collision with the world.')
-        print("The collision matrix is", goals_world_collisions)
-        return False
+    # World-collision check is only valid in single-tile mode.
+    # For multi-tile, global positions extend beyond [-1, 1]² and the
+    # reference_task SDF covers only tile (0,0), so out-of-tile positions
+    # would be falsely flagged as world collisions.
+    all_pos = torch.stack(start_state_pos_l + goal_state_pos_l)
+    is_single_tile = torch.all(all_pos.abs() <= 1.0 + 0.05)
+    if is_single_tile:
+        starts_world_collisions = reference_task.compute_collision(torch.stack(start_state_pos_l))
+        if torch.any(starts_world_collisions):
+            print('Start states are in collision with the world.')
+            print("The collision matrix is", starts_world_collisions)
+            return False
+        goals_world_collisions = reference_task.compute_collision(torch.stack(goal_state_pos_l))
+        if torch.any(goals_world_collisions):
+            print('Goal states are in collision with the world.')
+            print("The collision matrix is", goals_world_collisions)
+            return False
     return True
 
 

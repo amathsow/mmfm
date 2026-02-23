@@ -22,7 +22,7 @@ class MMFParams:
     # Novel: 'kar' (Kinematically-Anchored Residual) - FASTEST, exploits physics prior
     # Standard: 'euler' (fast), 'rk4' (accurate), 'rkf45' (high accuracy)
     # torchdiffeq (requires: pip install torchdiffeq): 'dopri5', 'dopri8', 'adaptive_heun', 'bosh3'
-    sampling_method = 'kar'  # RECOMMENDED: 'kar' for fastest inference with physics prior
+    sampling_method = 'euler'  # RECOMMENDED: 'kar' for fastest inference with physics prior
     clip_vector_field_magnitude = None  # Set to float (e.g., 10.0) for numerical stability if needed
     
     # KAR (Kinematically-Anchored Residual) parameters
@@ -40,14 +40,12 @@ class MMFParams:
     
 
     
-    # Cost weights 
+    # Cost weights  used for guidance
     weight_grad_cost_collision = 2e-2
     weight_grad_cost_smoothness = 8e-2
     weight_grad_cost_constraints = 2e-1
     weight_grad_cost_soft_constraints = 2e-2
 
-   
-    
     
 
     # Multi-agent planning parameters
