@@ -23,7 +23,7 @@ import matplotlib.pyplot as plt
 
 # ── cosmetics ────────────────────────────────────────────────────────────────
 MMFM_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
-DEFAULT_CSV_DIR = os.path.join(MMFM_ROOT, "comparison_results_random")
+DEFAULT_CSV_DIR = os.path.join(MMFM_ROOT, "comparison_results")
 
 # Short display name for each raw environment key
 ENV_LABELS = {
@@ -57,9 +57,10 @@ METRICS = [
 
 METHOD_STYLES = {
     "MMF:GLIDE+FlowMatching": dict(color="#2166ac", marker="o", linewidth=2.0, label="GLIDE (ours)"),
-    "MMD:ECBS+MPD":           dict(color="#d6604d", marker="s", linewidth=1.5, linestyle="--", label="MMD: ECBS+MPD"),
+    "MMD:ECBS+MPD":           dict(color="#d6604d", marker="s", linewidth=1.5, linestyle="--", label="ECBS + MPD"),
+    "MMD:PP+MPD":             dict(color="#4dac26", marker="^", linewidth=1.5, linestyle="--", label="PP + MPD"),
 }
-DEFAULT_STYLE = dict(marker="^", linewidth=1.5)
+DEFAULT_STYLE = dict(marker="D", linewidth=1.5)
 
 
 def _find_latest_csv(directory: str) -> Optional[str]:

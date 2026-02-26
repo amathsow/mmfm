@@ -44,6 +44,8 @@ from typing import List, Tuple, Optional
 import torch
 import torch.nn.functional as F
 import numpy as np
+import matplotlib
+matplotlib.use('Agg')  # Non-interactive backend; avoids Tk thread crashes
 import matplotlib.pyplot as plt
 
 from mmf.common.experiments import TrialSuccessStatus
@@ -483,10 +485,35 @@ class GLIDEPlanner:
             status = "OK" if goal_errs[i] < 0.1 else "WARNING - rail doesn't reach goal!"
             print(f"    Agent {i}: start_err={start_errs[i]:.4f}, goal_err={goal_errs[i]:.4f} {status}")
         
-        # Check for problematic rails
-        bad_rails = goal_errs > 0.1
+        # Fix bad rails: FM planner doesn't handle global (multi-tile) frames.
+        # Any rail with start_err > 0.5 OR goal_err > 0.5 is in the wrong frame.
+        # Replace with a straight-line rail in global frame (optimal for empty envs).
+        BAD_THRESHOLD = 0.5
+        bad_rails = (start_errs > BAD_THRESHOLD) | (goal_errs > BAD_THRESHOLD)
         if bad_rails.any():
-            print(f"  {YELLOW}WARNING: {bad_rails.sum().item()} agents have rails that don't reach goal!{RESET}")
+            print(f"  {YELLOW}Replacing {bad_rails.sum().item()} mis-framed rails with straight-line global rails.{RESET}")
+            t_lin = torch.linspace(0, 1, self.horizon, **self.tensor_args)  # [H]
+            arc   = 4.0 * t_lin * (1.0 - t_lin)                            # bell: 0→1→0
+            # 4 evenly-spaced lateral directions so simultaneous crossings
+            # don't all converge to the exact same midpoint.
+            ARC_DIRS = [
+                torch.tensor([ 0.0,  1.0], **self.tensor_args),
+                torch.tensor([ 0.0, -1.0], **self.tensor_args),
+                torch.tensor([ 1.0,  0.0], **self.tensor_args),
+                torch.tensor([-1.0,  0.0], **self.tensor_args),
+            ]
+            arc_scale = self.collision_radius  # ~0.105 m lateral deviation at midpoint
+            for i in range(self.num_agents):
+                if not bad_rails[i]:
+                    continue
+                s = starts[i]
+                g = goals_tensor[i]
+                lateral = ARC_DIRS[i % 4] * arc_scale
+                straight = s.unsqueeze(0) + t_lin.unsqueeze(1) * (g - s)   # [H, 2]
+                self._rails_pos_nh2[i] = straight + arc.unsqueeze(1) * lateral
+                const_vel = (g - s) / (self.horizon * self.dt)
+                self._rails_vel_nh2[i] = const_vel.unsqueeze(0).expand(self.horizon, -1)
+                print(f"    Agent {i}: arced rail [{s[0]:.2f},{s[1]:.2f}] → [{g[0]:.2f},{g[1]:.2f}]")
 
     def _refresh_single_agent_rail(self, agent_idx: int, current_pos: torch.Tensor,
                                    goal_pos: torch.Tensor, **kwargs) -> bool:
@@ -520,6 +547,16 @@ class GLIDEPlanner:
 
         traj = out.trajs_final[best_idx].squeeze(0)  # [H, 4]
         pos = self.reference_robot.get_position(traj)  # [H, 2]
+
+        # If the FM rail doesn't reach the goal (out-of-distribution global pos),
+        # fall back to a straight-line rail from current_pos to goal_pos.
+        goal_err = torch.norm(pos[-1] - goal_pos).item()
+        start_err = torch.norm(pos[0] - current_pos).item()
+        if goal_err > 0.5 or start_err > 0.5:
+            t_lin = torch.linspace(0, 1, self.horizon, **self.tensor_args)
+            pos = current_pos.unsqueeze(0) + t_lin.unsqueeze(1) * (goal_pos - current_pos)
+            print(f"{YELLOW}    (straight-line fallback: start_err={start_err:.2f}, goal_err={goal_err:.2f}){RESET}")
+
         vel = torch.zeros_like(pos)
         vel[:-1] = (pos[1:] - pos[:-1]) / self.dt
         vel[-1] = vel[-2]
@@ -688,9 +725,11 @@ class GLIDEPlanner:
                 if task.compute_collision(safe[i].unsqueeze(0), margin=margin)[0]:
                     safe[i] = old_positions[i]
 
-        # --- Final fallback: symmetric mutual freeze ---
-        # Both agents in a residual violation revert to old_positions.
-        # Exception: if one is at-goal (immovable), only the other yields.
+        # --- Final fallback: priority-based single-agent freeze ---
+        # Heavier agent (closer to goal) keeps its candidate position; lighter yields.
+        # Equal-mass ties broken by lower agent index (deterministic, no deadlock).
+        # This replaces the old symmetric freeze which caused permanent deadlocks
+        # when two equal-mass agents met head-on: both froze, blocking all others.
         diff = safe.unsqueeze(0) - safe.unsqueeze(1)
         dist = torch.norm(diff, dim=2)
         still_bad = (dist < threshold) & (dist > 1e-6)
@@ -700,12 +739,13 @@ class GLIDEPlanner:
                     if not still_bad[i, j]:
                         continue
                     if at_goal_mask[i]:
-                        safe[j] = old_positions[j]   # j yields to immovable goal agent
+                        safe[j] = old_positions[j]       # j yields to immovable goal agent
                     elif at_goal_mask[j]:
-                        safe[i] = old_positions[i]   # i yields to immovable goal agent
+                        safe[i] = old_positions[i]       # i yields to immovable goal agent
+                    elif mass[i] >= mass[j]:
+                        safe[j] = old_positions[j]       # j (lighter/higher-idx) yields
                     else:
-                        safe[i] = old_positions[i]   # symmetric: both yield
-                        safe[j] = old_positions[j]
+                        safe[i] = old_positions[i]       # i (lighter) yields
 
         return safe
 
@@ -1158,13 +1198,13 @@ class GLIDEPlanner:
                                     linewidth=1.5, alpha=0.9, zorder=10)
             ax.add_patch(circle)
             # Agent number label
-            ax.text(positions_np[i, 0], positions_np[i, 1], str(i), 
-                   ha='center', va='center', fontsize=8, fontweight='bold',
+            ax.text(positions_np[i, 0], positions_np[i, 1], str(i),
+                   ha='center', va='center', fontsize=11, fontweight='bold',
                    color='white', zorder=11)
-        
+
         # Title
         if title:
-            ax.set_title(title, fontsize=14, fontweight='bold')
+            ax.set_title(title, fontsize=20, fontweight='bold')
         
         ax.set_aspect('equal')
         ax.axis('off')

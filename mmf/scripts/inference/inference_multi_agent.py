@@ -334,7 +334,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 30
+    test_config_single_tile.num_agents = 5
     test_config_single_tile.instance_name = "test"
     test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "PaPS", "GLIDE", "GLIDE-MPC"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
@@ -348,7 +348,7 @@ if __name__ == '__main__':
     test_config_single_tile.paper_figures_dir = None  # Will use results_dir/paper_figures by default
 
     example_type = "single_tile"
-    # example_type = "multi_tile"
+    #example_type = "multi_tile"
     # ============================
     # Single tile.
     # ============================
@@ -390,7 +390,7 @@ if __name__ == '__main__':
     if example_type == "multi_tile":
         test_config_multiple_tiles = test_config_single_tile
         test_config_multiple_tiles.num_agents = 4
-        test_config_multiple_tiles.stagger_start_time_dt = 5
+        test_config_multiple_tiles.stagger_start_time_dt = 0
         test_config_multiple_tiles.global_model_ids = \
             [['EnvEmptyNoWait2D-RobotPlanarDisk', 'EnvEmptyNoWait2D-RobotPlanarDisk']]
 
@@ -402,6 +402,6 @@ if __name__ == '__main__':
             (torch.tensor([[0, 0.8], [0, 0.3], [0, -0.3], [0, -0.8]], **tensor_args),
              torch.tensor([[0, -0.8], [0, -0.3], [0, 0.3], [0, 0.8]], **tensor_args))
         print(test_config_multiple_tiles.start_state_pos_l)
-        test_config_multiple_tiles.multi_agent_planner_class = "XECBS"
+        test_config_multiple_tiles.multi_agent_planner_class = "GLIDE" # "PP", "CBS", "PaPS", "GLIDE", "GLIDE-MPC"
         run_multi_agent_trial(test_config_multiple_tiles)
         print(GREEN, 'OK.', RESET)
