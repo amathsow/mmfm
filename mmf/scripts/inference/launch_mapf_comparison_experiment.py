@@ -430,7 +430,7 @@ if __name__ == "__main__":
             "EnvHighways2DRobotPlanarDiskSmallCircle",
             "EnvConveyor2DRobotPlanarDiskCircle"
         ]
-        num_agents_test = [5, 10, 15, 20, 25, 30]
+        num_agents_test = [5, 10, 15, 20, 25, 30, 35]
         
         # Full planner suites
         # MMF: Flow Matching based planners

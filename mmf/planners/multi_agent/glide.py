@@ -211,6 +211,7 @@ class GLIDEPlanner:
             timesteps.append(self.horizon - 1)  # Always include final frame (100%)
             self._paper_viz_timesteps = sorted(set(timesteps))
             self._paper_viz_count = 0
+            self._paper_fig_counter = 0  # reset sequential filename counter
             print(f"  Coordination snapshots at t={self._paper_viz_timesteps}")
         
         # Progress indices for rail following
@@ -256,7 +257,8 @@ class GLIDEPlanner:
                 self.render_paper_figure(
                     positions, goals, timestep=t, stage=f"2_coord_{self._paper_viz_count}",
                     output_dir=paper_dir, show_rails=True,
-                    title=f"Stage 2: Coordination (t={t}, {progress_pct}%)"
+                    title=f"Stage 2: Coordination (t={t}, {progress_pct}%)",
+                    trajectory_history=trajectories[:, :t+1, :2]
                 )
 
             # Check goal progress
@@ -1136,7 +1138,8 @@ class GLIDEPlanner:
     def render_paper_figure(self, positions: torch.Tensor, goals: torch.Tensor,
                              timestep: int, stage: str, output_dir: str,
                              show_rails: bool = True, show_velocities: bool = False,
-                             title: str = None):
+                             title: str = None,
+                             trajectory_history: torch.Tensor = None):
         """
         Render a single frame for paper illustration.
         
@@ -1167,14 +1170,22 @@ class GLIDEPlanner:
             show_robot_in_image=False
         )
         
-        # Draw FM rails (faded)
+        # Draw FM rails (faded background)
         if show_rails and self._rails_pos_nh2 is not None:
             for i in range(self.num_agents):
                 rail = self._rails_pos_nh2[i].cpu().numpy()  # [H, 2]
                 color = self.agent_color_l[i]
-                ax.plot(rail[:, 0], rail[:, 1], '-', color=color, alpha=0.3, linewidth=1.5,
-                        label=f'Rail {i}' if i == 0 else None)
-        
+                alpha = 0.5 if trajectory_history is None else 0.2  # brighter on Stage 1
+                ax.plot(rail[:, 0], rail[:, 1], '-', color=color, alpha=alpha, linewidth=1.5)
+
+        # Draw traversed path (bold, same color) — Stage 2 only
+        if trajectory_history is not None and trajectory_history.shape[1] > 1:
+            hist_np = trajectory_history.cpu().numpy()  # [N, T, 2]
+            for i in range(self.num_agents):
+                color = self.agent_color_l[i]
+                ax.plot(hist_np[i, :, 0], hist_np[i, :, 1],
+                        '-', color=color, alpha=0.9, linewidth=3.0, solid_capstyle='round', zorder=8)
+
         # Draw start positions (squares)
         starts = torch.stack(self.start_state_pos_l).cpu().numpy()
         for i in range(self.num_agents):

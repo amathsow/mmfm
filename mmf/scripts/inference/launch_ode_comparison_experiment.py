@@ -304,9 +304,9 @@ if __name__ == "__main__":
     else:
         ode_solvers = ['euler', 'kar', 'rk4']
         experiment_instance_names = ALL_ENVS
-        num_agents_test = [5, 10, 15, 20, 25, 30]
+        num_agents_test = [5, 10, 15, 20, 25]
         num_trials_per_combination = 5
-        runtime_limit = 60 * 10  # 10 minutes
+        runtime_limit = 60 * 20  # 10 minutes
         render_animation = False
 
     # Command-line overrides
