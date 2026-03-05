@@ -182,14 +182,14 @@ class FlowMatchingModel(nn.Module, ABC):
         # KAR parameters — read from MMFParams so the config is the single source of truth
         if _KAR_PARAMS is not None:
             self.kar_dt_min_factor = getattr(_KAR_PARAMS, 'kar_dt_min_factor', 1.0)
-            self.kar_dt_max_factor = getattr(_KAR_PARAMS, 'kar_dt_max_factor', 8.0)
+            self.kar_dt_max_factor = getattr(_KAR_PARAMS, 'kar_dt_max_factor', 6.0)
             self.kar_residual_threshold = getattr(_KAR_PARAMS, 'kar_residual_threshold', 0.15)
-            self.kar_skip_threshold = getattr(_KAR_PARAMS, 'kar_skip_threshold', 0.05)
+            self.kar_skip_threshold = getattr(_KAR_PARAMS, 'kar_skip_threshold', 0.02)
         else:
             self.kar_dt_min_factor = 1.0
-            self.kar_dt_max_factor = 8.0
+            self.kar_dt_max_factor = 6.0
             self.kar_residual_threshold = 0.15
-            self.kar_skip_threshold = 0.05
+            self.kar_skip_threshold = 0.02
 
     @classmethod
     def get_available_sampling_methods(cls):

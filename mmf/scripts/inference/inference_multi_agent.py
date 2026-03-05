@@ -31,7 +31,7 @@ from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_l
 from mmf.utils.trajectory_utils import interpolate_traj_via_points
 from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
 from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
-from mmf.planners.multi_agent import CBS, PrioritizedPlanning, PaPSPlanner, GLIDEPlanner, GLIDEMPCPlanner
+from mmf.planners.multi_agent import CBS, PrioritizedPlanning, GLIDEPlanner, GLIDEParallelPlanner
 from mmf.planners.single_agent import FlowMatchingPlanner
 from mmf.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
 from mmf.common.conflicts import VertexConflict, PointConflict, EdgeConflict
@@ -60,7 +60,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # ============================
     # GLIDE doesn't use inter-agent constraints (reactive coordination instead)
     # Set constraint weights to 0 for GLIDE to avoid unnecessary computation
-    is_glide = test_config.multi_agent_planner_class in ["GLIDE", "GLIDE-MPC"]
+    is_glide = test_config.multi_agent_planner_class in ["GLIDE", "GLIDE-Parallel"]
     
     low_level_planner_model_args = {
         'planner_alg': 'flow_matching',
@@ -71,7 +71,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         'start_guide_fraction': mmf_params.start_guide_fraction,
         # Cost weights - constraint weights are 0 for GLIDE (no inter-agent constraints)
         'weight_grad_cost_collision': mmf_params.weight_grad_cost_collision,
-        'weight_grad_cost_smoothness': mmf_params.weight_grad_cost_smoothness,
+        'weight_grad_cost_smoothness': 0.0 if is_glide else mmf_params.weight_grad_cost_smoothness,
         'weight_grad_cost_constraints': 0.0 if is_glide else mmf_params.weight_grad_cost_constraints,
         'weight_grad_cost_soft_constraints': 0.0 if is_glide else mmf_params.weight_grad_cost_soft_constraints,
         'factor_num_interpolated_points_for_collision': mmf_params.factor_num_interpolated_points_for_collision,
@@ -220,12 +220,10 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         multi_agent_planner_class = CBS
     elif test_config.multi_agent_planner_class == "PP":
         multi_agent_planner_class = PrioritizedPlanning
-    elif test_config.multi_agent_planner_class in ["PaPS", "PaPs", "PAPS"]:
-        multi_agent_planner_class = PaPSPlanner
     elif test_config.multi_agent_planner_class == "GLIDE":
         multi_agent_planner_class = GLIDEPlanner
-    elif test_config.multi_agent_planner_class == "GLIDE-MPC":
-        multi_agent_planner_class = GLIDEMPCPlanner
+    elif test_config.multi_agent_planner_class == "GLIDE-Parallel":
+        multi_agent_planner_class = GLIDEParallelPlanner
     else:
         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
     planner = multi_agent_planner_class(low_level_planner_l,
@@ -334,9 +332,9 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 20
+    test_config_single_tile.num_agents = 10
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "PaPS", "GLIDE", "GLIDE-MPC"
+    test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
     test_config_single_tile.stagger_start_time_dt = 0
     test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes.
@@ -363,16 +361,15 @@ if __name__ == '__main__':
         # Choose starts and goals.
         test_config_single_tile.agent_skeleton_l = [[[0, 0]]] * test_config_single_tile.num_agents
         torch.random.manual_seed(10)
-        # Option 1: Circle formation (deterministic) - HARDER TEST: agents swap through center
-        test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-            get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
-        # Option 2: Random starts and goals
+        # Option 1: Circle formation (deterministic) - works for Empty/Conveyor only
         # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-        # get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
-        #                                  EnvConveyor2D,
-        #                                  tensor_args,
-        #                                  margin=0.2,
-        #                                  obstacle_margin=0.11)
+        #     get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
+        # Option 2: Random starts and goals - required for Highways/DropRegion (obstacles at radius 0.8)
+        test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
+            get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
+                                             EnvConveyor2D,
+                                             tensor_args,
+                                             margin=0.15)
         # A third option is to get starts and goals in a "boundary" formation.
         # get_start_goal_pos_boundary(test_config_single_tile.num_agents, 0.85)
         # And a final option is to hard-code starts and goals.

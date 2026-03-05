@@ -107,7 +107,11 @@ def run_ode_comparison(
     from mmf.common.experiments import MultiAgentPlanningExperimentConfig as MMFExperimentConfig
     from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig as MMFTrialConfig
     from mmf.common.experiments.experiment_utils import combine_and_save_results_for_experiment as combine_mmf_results
-    from mmf.common import get_start_goal_pos_circle
+    from mmf.common import get_start_goal_pos_circle, get_start_goal_pos_random_in_env
+    from torch_robotics.environments.env_highways_2d import EnvHighways2D
+    from torch_robotics.environments.env_drop_region_2d import EnvDropRegion2D
+    import torch
+    _tensor_args = {'dtype': torch.float32, 'device': 'cuda'}
 
     # Circle formation: instance name = model ID, matching inference_multi_agent.py convention
     ENV_MODEL_MAP = {
@@ -115,6 +119,13 @@ def run_ode_comparison(
         'EnvHighways2D-RobotPlanarDisk':   [['EnvHighways2D-RobotPlanarDisk']],
         'EnvConveyor2D-RobotPlanarDisk':   [['EnvConveyor2D-RobotPlanarDisk']],
         'EnvDropRegion2D-RobotPlanarDisk': [['EnvDropRegion2D-RobotPlanarDisk']],
+    }
+    # Environments where circle placement works (open space at radius 0.8)
+    CIRCLE_ENVS = {'EnvEmpty2D-RobotPlanarDisk', 'EnvConveyor2D-RobotPlanarDisk'}
+    # Environments with interior obstacles — must use random collision-free placement (matching MMD convention)
+    ENV_CLASS_MAP = {
+        'EnvHighways2D-RobotPlanarDisk':   EnvHighways2D,
+        'EnvDropRegion2D-RobotPlanarDisk': EnvDropRegion2D,
     }
     CIRCLE_RADIUS = 0.8
 
@@ -156,7 +167,16 @@ def run_ode_comparison(
                     _set_trial_seed(num_agents, trial_idx)
                     global_model_ids = ENV_MODEL_MAP[instance_name]
                     agent_skeleton_l = [[[0, 0]]] * num_agents
-                    start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(num_agents, CIRCLE_RADIUS)
+                    if instance_name in CIRCLE_ENVS:
+                        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(num_agents, CIRCLE_RADIUS)
+                    else:
+                        env_class = ENV_CLASS_MAP[instance_name]
+                        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(
+                            num_agents=num_agents,
+                            env_class=env_class,
+                            tensor_args=_tensor_args,
+                            margin=0.15,
+                        )
 
                     trial_config = MMFTrialConfig()
                     trial_config.time_str = solver_time_str
@@ -283,7 +303,7 @@ if __name__ == "__main__":
     ALL_ENVS = [
         'EnvEmpty2D-RobotPlanarDisk',
         'EnvHighways2D-RobotPlanarDisk',
-        'EnvConveyor2D-RobotPlanarDisk',
+        'EnvConveyor2D-RobotPlanarDisk', 
         'EnvDropRegion2D-RobotPlanarDisk',
     ]
 
@@ -306,7 +326,7 @@ if __name__ == "__main__":
         experiment_instance_names = ALL_ENVS
         num_agents_test = [5, 10, 15, 20, 25]
         num_trials_per_combination = 5
-        runtime_limit = 60 * 20  # 10 minutes
+        runtime_limit = 60 * 20  # 20 minutes
         render_animation = False
 
     # Command-line overrides
