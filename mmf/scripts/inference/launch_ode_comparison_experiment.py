@@ -308,7 +308,7 @@ if __name__ == "__main__":
     ]
 
     if args.test:
-        ode_solvers = ['euler', 'kar']
+        ode_solvers = ['euler', 'rk4']
         experiment_instance_names = ALL_ENVS
         num_agents_test = [5, 10]
         num_trials_per_combination = 1
@@ -322,7 +322,7 @@ if __name__ == "__main__":
         print(f"  Trials: {num_trials_per_combination}")
         print("=" * 60)
     else:
-        ode_solvers = ['euler', 'kar', 'rk4']
+        ode_solvers = ['euler', 'rk4', 'rkf45']
         experiment_instance_names = ALL_ENVS
         num_agents_test = [5, 10, 15, 20, 25]
         num_trials_per_combination = 5
