@@ -76,6 +76,11 @@ def _set_trial_seed(num_agents, trial_idx):
 #   'env_class'  : Python class name (for random placement)
 #   'radius'     : circle radius (for circle placement)
 ENV_CONFIGS = {
+    'EnvEmpty2D-RobotPlanarDisk': {
+        'model_ids': [['EnvEmpty2D-RobotPlanarDisk']],
+        'placement': 'random',
+        'env_class': 'EnvEmpty2D',
+    },
     'EnvConveyor2D-RobotPlanarDisk': {
         'model_ids': [['EnvConveyor2D-RobotPlanarDisk']],
         'placement': 'random',
@@ -84,7 +89,7 @@ ENV_CONFIGS = {
     'EnvHighways2D-RobotPlanarDisk': {
         'model_ids': [['EnvHighways2D-RobotPlanarDisk']],
         'placement': 'circle',
-        'radius': 0.5,   # SmallCircle — stays in the open centre of Highways
+        'radius': 0.5,
     },
 }
 
@@ -124,6 +129,7 @@ def run_glide_comparison(
     from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig as MMFTrialConfig
     from mmf.common.experiments.experiment_utils import combine_and_save_results_for_experiment as combine_mmf_results
     from mmf.common import get_start_goal_pos_circle, get_start_goal_pos_random_in_env
+    from torch_robotics.environments.env_empty_2d     import EnvEmpty2D
     from torch_robotics.environments.env_conveyor_2d  import EnvConveyor2D
     from torch_robotics.environments.env_highways_2d  import EnvHighways2D
     import torch
@@ -131,6 +137,7 @@ def run_glide_comparison(
     _tensor_args = {'dtype': torch.float32, 'device': 'cuda'}
 
     ENV_CLASS_LOOKUP = {
+        'EnvEmpty2D':    EnvEmpty2D,
         'EnvConveyor2D': EnvConveyor2D,
         'EnvHighways2D': EnvHighways2D,
     }
@@ -317,9 +324,9 @@ if __name__ == "__main__":
         print("=" * 60)
     else:
         planners                  = ALL_PLANNERS
-        experiment_instance_names = ALL_ENVS
-        num_agents_test           = [10, 20, 30, 40, 50]
-        num_trials_per_combination = 4
+        experiment_instance_names = ['EnvEmpty2D-RobotPlanarDisk', 'EnvConveyor2D-RobotPlanarDisk']
+        num_agents_test           = [10, 20, 30, 40, 45]
+        num_trials_per_combination = 10
         runtime_limit             = 60 * 15  # 15 min per trial (N=50 can be slow)
         render_animation          = False
 

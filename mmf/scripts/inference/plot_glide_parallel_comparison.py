@@ -26,6 +26,7 @@ import matplotlib.pyplot as plt
 # ── paths ─────────────────────────────────────────────────────────────────────
 MMFM_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 DEFAULT_CSV_DIR = os.path.join(MMFM_ROOT, "glide_parallel_comparison_results")
+ICON_DIR = os.path.join(MMFM_ROOT, "fm_ode_results")  # reuse icons from ODE experiment
 
 # ── cosmetics ─────────────────────────────────────────────────────────────────
 ENV_LABELS = {
@@ -33,6 +34,12 @@ ENV_LABELS = {
     "EnvHighways2D-RobotPlanarDisk":   "Highways",
     "EnvConveyor2D-RobotPlanarDisk":   "Conveyor",
     "EnvDropRegion2D-RobotPlanarDisk": "Drop Region",
+}
+ENV_ICONS = {
+    "EnvEmpty2D-RobotPlanarDisk":      os.path.join(ICON_DIR, "empty_map.png"),
+    "EnvHighways2D-RobotPlanarDisk":   os.path.join(ICON_DIR, "highways_map.png"),
+    "EnvConveyor2D-RobotPlanarDisk":   os.path.join(ICON_DIR, "conveyor_map.png"),
+    "EnvDropRegion2D-RobotPlanarDisk": "",
 }
 ENV_ORDER = [
     "EnvConveyor2D-RobotPlanarDisk",
@@ -43,9 +50,8 @@ ENV_ORDER = [
 
 # (csv_column, col_title, y_label, ylim_or_None)
 METRICS = [
-    ("avg_planning_time",  "Planning Time (s)", "Time (s)",  None),
-    ("success_rate",       "Success Rate",      "SR",        (0.0, 1.05)),
-    ("avg_data_adherence", "Data Adherence",    "Adherence", (0.0, 1.05)),
+    ("avg_planning_time",  "Planning Time (s)", "Time (s)", None),
+    ("success_rate",       "Success Rate",      "SR",       (0.0, 1.05)),
 ]
 
 PLANNER_STYLES = {
@@ -89,7 +95,7 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = "GLIDE vs GLIDE-Paral
 
     fig, axes = plt.subplots(
         nrows=n_rows, ncols=n_cols,
-        figsize=(4.2 * n_cols, 2.8 * n_rows),
+        figsize=(2.8 * n_cols, 2.0 * n_rows),
         squeeze=False,
     )
 
@@ -105,9 +111,9 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = "GLIDE vs GLIDE-Paral
                 if df_p.empty or col not in df_p.columns:
                     continue
 
-                # For non-SR metrics skip agent counts where SR == 0
+                # For non-SR metrics, only show points where SR == 1.0
                 if col != "success_rate" and "success_rate" in df_p.columns:
-                    df_p = df_p[df_p["success_rate"] > 0]
+                    df_p = df_p[df_p["success_rate"] == 1.0]
                 if df_p.empty:
                     continue
 
@@ -117,18 +123,14 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = "GLIDE vs GLIDE-Paral
                 label = style.pop("label", planner)
                 ax.plot(x, y, label=label, **style)
 
-                # Mark partial success on success_rate plot
-                if col == "success_rate":
-                    fail = df_p[df_p["success_rate"] < 1.0]
-                    if not fail.empty:
-                        ax.scatter(fail["num_agents"], fail["success_rate"],
-                                   marker="x", s=80, color="red", zorder=5, lw=2)
-
             if col == "success_rate":
                 ax.axhline(1.0, color="green", ls=":", lw=1.0, alpha=0.4)
 
             if ylim:
                 ax.set_ylim(*ylim)
+            all_x = sorted(df_env["num_agents"].unique().astype(int).tolist())
+            ax.set_xticks(all_x)
+            ax.set_xticklabels([str(v) for v in all_x])
             ax.set_xlabel("# agents", fontsize=8)
             ax.tick_params(labelsize=7)
             ax.grid(True, linestyle="--", alpha=0.4)
@@ -140,15 +142,17 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = "GLIDE vs GLIDE-Paral
 
             if col_idx == 0:
                 ax.set_ylabel(y_label, fontsize=8)
-
-        axes[row_idx][0].annotate(
-            env_label,
-            xy=(0, 0.5), xycoords="axes fraction",
-            xytext=(-0.52, 0.5), textcoords="axes fraction",
-            ha="right", va="center",
-            fontsize=10, fontweight="bold",
-            rotation=0,
-        )
+                # Embed map icon as inset in the planning time plot
+                icon_path = ENV_ICONS.get(env, "")
+                if icon_path and os.path.exists(icon_path):
+                    from matplotlib.image import imread
+                    from mpl_toolkits.axes_grid1.inset_locator import inset_axes
+                    img = imread(icon_path)
+                    axins = inset_axes(ax, width="30%", height="45%", loc="upper left")
+                    axins.imshow(img)
+                    axins.axis("off")
+                    axins.set_title(f"{env_label} Map",
+                                    fontsize=6, fontweight="bold", pad=2)
 
     # Shared legend
     handles, labels = [], []
@@ -159,18 +163,17 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = "GLIDE vs GLIDE-Paral
         handles.append(h)
         labels.append(label)
 
+    fig.tight_layout()
     fig.legend(
         handles, labels,
         loc="upper center",
         ncol=len(planners),
-        bbox_to_anchor=(0.5, 1.02),
+        bbox_to_anchor=(0.5, 1.04),
         fontsize=9,
         frameon=True,
     )
-
-    fig.suptitle(title, fontsize=12, y=1.06)
-    fig.tight_layout(rect=[0.08, 0, 1, 1])
-    fig.savefig(out_png, dpi=200, bbox_inches="tight")
+    fig.subplots_adjust(top=0.88)
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved: {out_png}")
 

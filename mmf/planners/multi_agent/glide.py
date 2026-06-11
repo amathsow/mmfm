@@ -229,7 +229,7 @@ class GLIDEPlanner:
         
         # Base horizon from FM + extra recovery budget in dense settings.
         # Dense scenes (many agents) often need a bit more coordination time.
-        horizon_multiplier = 2.5 if self.num_agents >= 20 else 2.0
+        horizon_multiplier = 3 if self.num_agents >= 20 else 2.0
         max_horizon = int(self.horizon * horizon_multiplier)
         
         # Trajectory storage [num_agents, max_horizon, 4]

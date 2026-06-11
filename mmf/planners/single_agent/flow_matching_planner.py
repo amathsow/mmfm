@@ -60,7 +60,8 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                  tensor_args: dict = None,
                  use_guidance: bool = True,
                  sampling_method: str = 'rkf45',
-                 results_dir: str = None,  
+                 results_dir: str = None,
+                 coord_scale: float = 1.0,
                  **kwargs):
 
         super().__init__()
@@ -80,7 +81,8 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         self.planner_alg = planner_alg
         self.device = get_torch_device(device)
         self.tensor_args = tensor_args or {'device': self.device, 'dtype': torch.float32}
-        self.results_dir = results_dir or "results"  
+        self.results_dir = results_dir or "results"
+        self.coord_scale = coord_scale  # >1 when environment is larger than training map
 
         args = load_params_from_yaml(os.path.join(model_dir, "args.yaml"))
         
@@ -196,8 +198,11 @@ class FlowMatchingPlanner(SingleAgentPlanner):
         # Run motion planning inference setup 
         
         ########
-        # Normalize start and goal positions 
-        hard_conds = self.dataset.get_hard_conditions(torch.vstack((start_state_pos, goal_state_pos)), normalize=True)
+        # Normalize start and goal positions
+        # If coord_scale > 1 the env is larger than the training map: scale down to model space first.
+        _start = start_state_pos / self.coord_scale
+        _goal  = goal_state_pos  / self.coord_scale
+        hard_conds = self.dataset.get_hard_conditions(torch.vstack((_start, _goal)), normalize=True)
         context = None
         
         ########
@@ -329,8 +334,8 @@ class FlowMatchingPlanner(SingleAgentPlanner):
                 trajs_normalized_iters, _, _ = self.run_constrained_local_inference(cost_constraints_l, experience)
         t_total = timer_inference.elapsed
 
-        # Un-normalize trajectory samples from the models
-        trajs_iters = self.dataset.unnormalize_trajectories(trajs_normalized_iters)
+        # Un-normalize trajectory samples from the models, then scale back to env space.
+        trajs_iters = self.dataset.unnormalize_trajectories(trajs_normalized_iters) * self.coord_scale
 
         trajs_final = trajs_iters[-1]
         trajs_final_coll, trajs_final_coll_idxs, trajs_final_free, trajs_final_free_idxs, _ = (

@@ -1,0 +1,2 @@
+from mmf.large_maps.env_conveyor_2d_large import EnvConveyor2DLarge
+from mmf.large_maps.env_highways_2d_large import EnvHighways2DLarge

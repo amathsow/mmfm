@@ -392,6 +392,8 @@ if __name__ == "__main__":
                         help='Comma-separated agent counts (e.g., "5,10,20,30")')
     parser.add_argument('--envs', type=str, default=None,
                         help='Comma-separated environment names (e.g., "EnvEmpty2DRobotPlanarDiskRandom")')
+    parser.add_argument('--placement', type=str, default='circle', choices=['circle', 'random'],
+                        help='Start/goal placement type: circle (default) or random')
     parser.add_argument('--mmf-only', action='store_true', help='Run only MMF planners (skip MMD)')
     parser.add_argument('--mmd-only', action='store_true', help='Run only MMD planners (skip MMF)')
     args = parser.parse_args()
@@ -422,24 +424,33 @@ if __name__ == "__main__":
         print("=" * 60)
     else:
         # Full experiment settings
-        runtime_limit = 60 * 10  # 10 minutes per trial
-        num_trials_per_combination = 4 
+        runtime_limit = 60 * 15  # 15 minutes per trial
+        num_trials_per_combination = 10
         render_animation = False
-        experiment_instance_names = [
+
+        # Circle: symmetric swap placement (Empty, Conveyor, DropRegion)
+        circle_envs = [
             "EnvEmpty2DRobotPlanarDiskCircle",
-            "EnvHighways2DRobotPlanarDiskSmallCircle",
-            "EnvConveyor2DRobotPlanarDiskCircle"
+            "EnvConveyor2DRobotPlanarDiskCircle",
+            "EnvDropRegion2DRobotPlanarDiskCircle",
         ]
-        num_agents_test = [5, 10, 15, 20, 25, 30, 35]
-        
-        # Full planner suites
-        # MMF: Flow Matching based planners
-        mmf_multi_agent_planners = ["GLIDE"]
-        # MMD: Diffusion (MPD) based planners  
+        # Random: Empty, Highways, Conveyor with random placement
+        random_envs = [
+            "EnvEmpty2DRobotPlanarDiskRandom",
+            "EnvHighways2DRobotPlanarDiskRandom",
+            "EnvConveyor2DRobotPlanarDiskRandom",
+        ]
+        experiment_instance_names = circle_envs if args.placement == 'circle' else random_envs
+
+        num_agents_test = [5, 10, 15, 20, 25, 30]
+
+        # MMF: Flow Matching planners
+        mmf_multi_agent_planners = ["GLIDE", "GLIDE-Parallel", "PP"]
+        # MMD: Diffusion (MPD) planners
         mmd_multi_agent_planners = ["ECBS", "PP"]
-        
+
         print("=" * 60)
-        print(" FULL EXPERIMENT MODE")
+        print(f" FULL EXPERIMENT MODE  [{args.placement.upper()} placement]")
         print("=" * 60)
     
     # Override with command line arguments if provided

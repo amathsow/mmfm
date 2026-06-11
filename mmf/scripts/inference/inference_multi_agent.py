@@ -44,6 +44,7 @@ from mmf.config.mmf_params import MMFParams as mmf_params
 from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig, MultiAgentPlanningSingleTrialResult, \
     get_result_dir_from_trial_config, TrialSuccessStatus
 from torch_robotics.environments import *
+from mmf.large_maps import EnvConveyor2DLarge, EnvHighways2DLarge
 allow_ops_in_compiled_graph()
 TRAINED_MODELS_DIR = 'mmf_trained_models/'
 device = 'cuda'
@@ -82,9 +83,10 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         'seed': mmf_params.seed,
         'results_dir': mmf_params.results_dir,
         'tensor_args': tensor_args,
+        'coord_scale': getattr(test_config, 'coord_scale', 1.0),
     }
- 
-    
+
+
     # ============================
     # High-level planner args
     # ============================
@@ -332,18 +334,18 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
 
 if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 10
+    test_config_single_tile.num_agents = 20
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
-    test_config_single_tile.single_agent_planner_class = "FlowMatching"  # Or "MPD"
+    test_config_single_tile.multi_agent_planner_class = "GLIDE-Parallel"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
+    test_config_single_tile.single_agent_planner_class = "FlowMatching"
     test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes.
+    test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes
     test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    test_config_single_tile.render_animation = True  # Change the `densify_trajs` call above to create nicer animations.
-    
+    test_config_single_tile.render_animation = True
+
     # Paper figure generation (set to True to generate 5 images for paper illustration)
-    test_config_single_tile.generate_paper_figures = False  # Set True for paper figures
-    test_config_single_tile.paper_figures_dir = None  # Will use results_dir/paper_figures by default
+    test_config_single_tile.generate_paper_figures = False
+    test_config_single_tile.paper_figures_dir = None
 
     example_type = "single_tile"
     #example_type = "multi_tile"
@@ -353,7 +355,6 @@ if __name__ == '__main__':
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
         #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
-        #test_config_single_tile.global_model_ids = [['EnvEmptyNoWait2D-RobotPlanarDisk']]
         test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
@@ -361,20 +362,18 @@ if __name__ == '__main__':
         # Choose starts and goals.
         test_config_single_tile.agent_skeleton_l = [[[0, 0]]] * test_config_single_tile.num_agents
         torch.random.manual_seed(10)
-        # Option 1: Circle formation (deterministic) - works for Empty/Conveyor only
-        # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-        #     get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
-        # Option 2: Random starts and goals - required for Highways/DropRegion (obstacles at radius 0.8)
+        # Option 1: Circle formation (deterministic) - HARDER TEST: agents swap through center
         test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-            get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
-                                             EnvConveyor2D,
-                                             tensor_args,
-                                             margin=0.15)
-        # A third option is to get starts and goals in a "boundary" formation.
-        # get_start_goal_pos_boundary(test_config_single_tile.num_agents, 0.85)
-        # And a final option is to hard-code starts and goals.
-        # (torch.tensor([[-0.8, 0], [0.8, -0]], **tensor_args),
-        #  torch.tensor([[0.8, -0], [-0.8, 0]], **tensor_args))
+            get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
+        # Option 2: Random starts and goals
+        # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
+        #     get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
+        #                                      EnvConveyor2D,
+        #                                      tensor_args,
+        #                                      margin=0.15)
+        # Option 3: Boundary formation
+        # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
+        #     get_start_goal_pos_boundary(test_config_single_tile.num_agents, 0.85)
         print("Starts:", test_config_single_tile.start_state_pos_l)
         print("Goals:", test_config_single_tile.goal_state_pos_l)
 
@@ -399,6 +398,6 @@ if __name__ == '__main__':
             (torch.tensor([[0, 0.8], [0, 0.3], [0, -0.3], [0, -0.8]], **tensor_args),
              torch.tensor([[0, -0.8], [0, -0.3], [0, 0.3], [0, 0.8]], **tensor_args))
         print(test_config_multiple_tiles.start_state_pos_l)
-        test_config_multiple_tiles.multi_agent_planner_class = "GLIDE" # "PP", "CBS", "PaPS", "GLIDE", "GLIDE-MPC"
+        test_config_multiple_tiles.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
         run_multi_agent_trial(test_config_multiple_tiles)
         print(GREEN, 'OK.', RESET)

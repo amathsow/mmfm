@@ -24,6 +24,7 @@ import matplotlib.pyplot as plt
 # ── cosmetics ────────────────────────────────────────────────────────────────
 MMFM_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../.."))
 DEFAULT_CSV_DIR = os.path.join(MMFM_ROOT, "comparison_results")
+ICON_DIR = os.path.join(MMFM_ROOT, "fm_ode_results")
 
 # Short display name for each raw environment key
 ENV_LABELS = {
@@ -36,6 +37,7 @@ ENV_LABELS = {
     "EnvEmpty2DRobotPlanarDiskCircle":           "Empty",
     "EnvHighways2DRobotPlanarDiskSmallCircle":   "Highways",
     "EnvConveyor2DRobotPlanarDiskCircle":        "Conveyor",
+    "EnvDropRegion2DRobotPlanarDiskCircle":      "Drop Region",
 }
 # Preferred row order (random first, then circle)
 ENV_ORDER = [
@@ -46,20 +48,40 @@ ENV_ORDER = [
     "EnvEmpty2DRobotPlanarDiskCircle",
     "EnvHighways2DRobotPlanarDiskSmallCircle",
     "EnvConveyor2DRobotPlanarDiskCircle",
+    "EnvDropRegion2DRobotPlanarDiskCircle",
 ]
+
+ENV_ICONS = {
+    "EnvEmpty2DRobotPlanarDiskRandom":         os.path.join(ICON_DIR, "empty_map.png"),
+    "EnvHighways2DRobotPlanarDiskRandom":      os.path.join(ICON_DIR, "highways_map.png"),
+    "EnvConveyor2DRobotPlanarDiskRandom":      os.path.join(ICON_DIR, "conveyor_map.png"),
+    "EnvEmpty2DRobotPlanarDiskCircle":         os.path.join(ICON_DIR, "empty_map.png"),
+    "EnvHighways2DRobotPlanarDiskSmallCircle": os.path.join(ICON_DIR, "highways_map.png"),
+    "EnvConveyor2DRobotPlanarDiskCircle":      os.path.join(ICON_DIR, "conveyor_map.png"),
+    "EnvDropRegion2DRobotPlanarDiskCircle":    os.path.join(ICON_DIR, "drop_region_map.png"),
+}
 
 # (csv_column, col_title, y_label, ylim_or_None, log_scale)
 METRICS = [
-    ("success_rate",        "Success Rate",      "SR",           (0.0, 1.05), False),
-    ("avg_planning_time",   "Planning Time (s)", "Time (s)",     None,        False),
-    ("avg_data_adherence",  "Data Adherence",    "Adherence",    (0.0, 1.05), False),
+    ("avg_planning_time",   "Planning Time (s)", "Time (s)",  None,        False),
+    ("success_rate",        "Success Rate",      "SR",        (0.0, 1.05), False),
+    ("avg_data_adherence",  "Data Adherence",    "Adherence", (0.0, 1.05), False),
 ]
 
 METHOD_STYLES = {
-    "MMF:GLIDE+FlowMatching": dict(color="#2166ac", marker="o", linewidth=2.0, label="GLIDE (ours)"),
-    "MMD:ECBS+MPD":           dict(color="#d6604d", marker="s", linewidth=1.5, linestyle="--", label="ECBS + MPD"),
-    "MMD:PP+MPD":             dict(color="#4dac26", marker="^", linewidth=1.5, linestyle="--", label="PP + MPD"),
+    "MMF:GLIDE+FlowMatching":          dict(color="#1a6faf", marker="o",  linewidth=2.0, linestyle="-",  label="GLIDE (ours)"),
+    "MMF:GLIDE-Parallel+FlowMatching": dict(color="#5aace0", marker="s",  linewidth=2.0, linestyle="-",  label="GLIDE-Parallel (ours)"),
+    "MMF:PP+FlowMatching":             dict(color="#e87d2b", marker="^",  linewidth=1.5, linestyle="-",  label="PP + FM"),
+    "MMD:ECBS+MPD":                    dict(color="#c62b2b", marker="s",  linewidth=1.5, linestyle="--", label="ECBS + MPD"),
+    "MMD:PP+MPD":                      dict(color="#2e9e44", marker="D",  linewidth=1.5, linestyle="--", label="PP + MPD"),
 }
+METHOD_ORDER = [
+    "MMF:GLIDE+FlowMatching",
+    "MMF:GLIDE-Parallel+FlowMatching",
+    "MMF:PP+FlowMatching",
+    "MMD:ECBS+MPD",
+    "MMD:PP+MPD",
+]
 DEFAULT_STYLE = dict(marker="D", linewidth=1.5)
 
 
@@ -87,9 +109,8 @@ def _auto_title(df: pd.DataFrame) -> str:
 def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
     if not title:
         title = _auto_title(df)
-    # Determine environments present (in preferred order)
+
     present_envs = [e for e in ENV_ORDER if e in df["environment"].unique()]
-    # Add any extras not in ENV_ORDER
     for e in sorted(df["environment"].unique()):
         if e not in present_envs:
             present_envs.append(e)
@@ -97,16 +118,17 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
     present_metrics = [(col, ct, yl, ylim, log) for col, ct, yl, ylim, log in METRICS
                        if col in df.columns]
 
+    all_methods = df["comparison_method"].unique()
+    methods = [m for m in METHOD_ORDER if m in all_methods]
+
     n_rows = len(present_envs)
     n_cols = len(present_metrics)
 
     fig, axes = plt.subplots(
         nrows=n_rows, ncols=n_cols,
-        figsize=(4.2 * n_cols, 2.8 * n_rows),
+        figsize=(2.8 * n_cols, 2.0 * n_rows),
         squeeze=False,
     )
-
-    methods = sorted(df["comparison_method"].unique())
 
     for row_idx, env in enumerate(present_envs):
         df_env = df[df["environment"] == env]
@@ -120,8 +142,6 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
                         .sort_values("num_agents"))
                 if df_m.empty or col not in df_m.columns:
                     continue
-
-                # For non-SR metrics skip agent counts where SR == 0
                 if col != "success_rate" and "success_rate" in df_m.columns:
                     df_m = df_m[df_m["success_rate"] > 0]
                 if df_m.empty:
@@ -133,34 +153,39 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
                 label = style.pop("label", method)
                 ax.plot(x, y, label=label, **style)
 
-            # Formatting
+            if col == "success_rate":
+                ax.axhline(1.0, color="green", ls=":", lw=1.0, alpha=0.4)
+
             if ylim:
                 ax.set_ylim(*ylim)
             if log_scale:
                 ax.set_yscale("log")
+
+            all_x = sorted(df_env["num_agents"].dropna().unique().astype(int).tolist())
+            ax.set_xticks(all_x)
+            ax.set_xticklabels([str(v) for v in all_x], fontsize=6)
             ax.set_xlabel("# agents", fontsize=8)
             ax.tick_params(labelsize=7)
             ax.grid(True, linestyle="--", alpha=0.4)
+            ax.spines["top"].set_visible(False)
+            ax.spines["right"].set_visible(False)
 
-            # Column title only on top row
             if row_idx == 0:
                 ax.set_title(col_title, fontsize=10, fontweight="bold", pad=6)
 
-            # Y-label only on leftmost column
             if col_idx == 0:
                 ax.set_ylabel(y_label, fontsize=8)
+                icon_path = ENV_ICONS.get(env, "")
+                if icon_path and os.path.exists(icon_path):
+                    from matplotlib.image import imread
+                    from mpl_toolkits.axes_grid1.inset_locator import inset_axes as _inset
+                    img = imread(icon_path)
+                    axins = _inset(ax, width="30%", height="45%", loc="upper left")
+                    axins.imshow(img)
+                    axins.axis("off")
+                    axins.set_title(f"{env_label} Map", fontsize=6, fontweight="bold", pad=2)
 
-        # Environment label on the left of each row
-        axes[row_idx][0].annotate(
-            env_label,
-            xy=(0, 0.5), xycoords="axes fraction",
-            xytext=(-0.52, 0.5), textcoords="axes fraction",
-            ha="right", va="center",
-            fontsize=10, fontweight="bold",
-            rotation=0,
-        )
-
-    # Shared legend at the top
+    # Shared legend
     handles, labels = [], []
     for method in methods:
         style = _method_style(method)
@@ -169,18 +194,17 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
         handles.append(h)
         labels.append(label)
 
+    fig.tight_layout()
     fig.legend(
         handles, labels,
         loc="upper center",
-        ncol=len(methods),
-        bbox_to_anchor=(0.5, 1.02),
-        fontsize=9,
+        ncol=min(len(methods), 3),
+        bbox_to_anchor=(0.5, 1.04),
+        fontsize=8,
         frameon=True,
     )
-
-    fig.suptitle(title, fontsize=12, y=1.06)
-    fig.tight_layout(rect=[0.08, 0, 1, 1])  # leave room on left for env labels
-    fig.savefig(out_png, dpi=200, bbox_inches="tight")
+    fig.subplots_adjust(top=0.88)
+    fig.savefig(out_png, dpi=300, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved: {out_png}")
 
