@@ -285,6 +285,8 @@ training_state.pkl
 
 # Comparison and evaluation results  
 comparison_results_*/
+fm_ode_results/
+glide_parallel_comparison_results/
 evaluation_*/
 metrics_*/
 

@@ -1,4 +1,4 @@
-# MMF (GLIDE): Multi-Robot Motion Planning with Flow Matching
+# GLIDE: Generative Learned Inertial Decoupled Execution for Multi-Robot Motion Planning
 
 This repository contains the MMF/GLIDE code for flow-matching-based multi-robot motion planning.
 
