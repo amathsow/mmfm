@@ -1,11 +1,6 @@
 # GLIDE: Generative Learned Inertial Decoupled Execution for Multi-Robot Motion Planning
 
-This repository contains the MMF/GLIDE code for flow-matching-based multi-robot motion planning.
-
-Main components:
-- flow-matching single-agent trajectory generation,
-- multi-agent coordination (`GLIDE`, `GLIDE-Parallel`, and baselines),
-- training and evaluation scripts used for the paper experiments.
+This repository provides the official codebase for GLIDE, a flow-matching-based framework for scalable multi-robot motion planning. It includes single-robot rail generation, multi-agent coordination (`GLIDE` and `GLIDE-Parallel`), and scripts for dataset preparation, training, and evaluation.
 
 ## 1) Installation
 
