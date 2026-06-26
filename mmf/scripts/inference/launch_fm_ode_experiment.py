@@ -491,11 +491,11 @@ def plot_results(csv_path: str, out_png: str = ''):
                     from matplotlib.image import imread
                     from mpl_toolkits.axes_grid1.inset_locator import inset_axes
                     img = imread(icon_path)
-                    axins = inset_axes(ax, width='30%', height='30%', loc='center')
+                    axins = inset_axes(ax, width='55%', height='55%', loc='center')
                     axins.imshow(img)
                     axins.axis('off')
                     axins.set_title(f"{ENV_LABELS.get(env, env)} Map",
-                                    fontsize=5, fontweight='bold', pad=2)
+                                    fontsize=7, fontweight='bold', pad=2)
 
     # Shared legend — collect FM handles + DDPM if present
     handles = []

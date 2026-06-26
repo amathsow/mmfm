@@ -145,8 +145,20 @@ class GLIDEPlanner:
         self.lookahead_steps = max(3, params.horizon // 12)
         
         # Joint SCP coordinator settings (internal, derived).
-        self.scp_iters = 4          # SCP linearization rounds
+        self.scp_iters = int(kwargs.get("scp_iters", 4))          # SCP linearization rounds
         self.scp_inertia = 0.10     # blend weight toward previous position
+
+        # Ablation toggles
+        self.use_scp = bool(kwargs.get("use_scp", True))
+        self.use_certifier = bool(kwargs.get("use_certifier", True))
+        # When SCP is disabled, the certifier should not silently replicate its
+        # iterative coordination via the 30-round inter-agent push. Toggle the
+        # certifier into "minimal" mode (obstacle backtrack + freeze only).
+        # When True (default), full certifier; when False, minimal.
+        self.certifier_iter_push = bool(kwargs.get("certifier_iter_push", True))
+        # Whether to apply obstacle-proximity mass boost. For a clean Uniform-Mass
+        # ablation, set this to False so mass is truly constant across all agents.
+        self.use_obstacle_mass_boost = bool(kwargs.get("use_obstacle_mass_boost", True))
 
         # Statistics
         self.fm_query_time = 0.0
@@ -253,11 +265,13 @@ class GLIDEPlanner:
             if self.generate_paper_figures and t in self._paper_viz_timesteps:
                 self._paper_viz_count += 1
                 paper_dir = self.paper_figures_dir or os.path.join(self.results_dir, "paper_figures")
-                progress_pct = int(100 * t / self.horizon)
+                # Round progress to nearest 5% for cleaner figure labels.
+                raw_pct = 100.0 * t / self.horizon
+                progress_pct = int(5 * round(raw_pct / 5))
                 self.render_paper_figure(
                     positions, goals, timestep=t, stage=f"2_coord_{self._paper_viz_count}",
                     output_dir=paper_dir, show_rails=True,
-                    title=f"Stage 2: Coordination (t={t}, {progress_pct}%)",
+                    title=f"Stage 2: Coordination ({progress_pct}% rail progress)",
                     trajectory_history=trajectories[:, :t+1, :2]
                 )
 
@@ -287,19 +301,27 @@ class GLIDEPlanner:
             desired_positions = positions + v_advection * self.dt
             
             # 2a. Generate candidate step via Mass-Weighted SCP
-            candidate_positions = self._safe_set_project_step(
-                old_positions=positions,
-                desired_positions=desired_positions,
-                goals=goals,
-                at_goal_mask=at_goal_mask
-            )
-            
+            if self.use_scp:
+                candidate_positions = self._safe_set_project_step(
+                    old_positions=positions,
+                    desired_positions=desired_positions,
+                    goals=goals,
+                    at_goal_mask=at_goal_mask
+                )
+            else:
+                # Ablation: bypass SCP — feed rail-advected positions directly to the certifier
+                candidate_positions = desired_positions.clone()
+
             # 2b. Certify safety via Backtracking Line Search
-            new_positions = self._backtrack_safety(
-                old_positions=positions,
-                candidate_positions=candidate_positions,
-                at_goal_mask=at_goal_mask
-            )
+            if self.use_certifier:
+                new_positions = self._backtrack_safety(
+                    old_positions=positions,
+                    candidate_positions=candidate_positions,
+                    at_goal_mask=at_goal_mask
+                )
+            else:
+                # Ablation: execute SCP candidate directly (no safety guarantee)
+                new_positions = candidate_positions.clone()
             
             # Recover velocity from projected position update
             velocities = (new_positions - positions) / self.dt
@@ -697,11 +719,14 @@ class GLIDEPlanner:
                     safe[i] = old_positions[i]
 
         # --- Phase 2: Iterative mass-weighted push (30 rounds, interleaved obstacle check) ---
+        # Ablation toggle: in minimal-certifier mode this iterative push is disabled,
+        # leaving only obstacle backtrack (Phase 1) and the final freeze fallback.
+        n_iter_rounds = 30 if self.certifier_iter_push else 0
         mass = self._compute_dynamic_mass(old_positions, goals)
         inv_mass = 1.0 / mass.clamp_min(0.1)
         inv_mass[at_goal_mask] = 0.0  # at-goal agents are truly immovable
 
-        for _ in range(30):
+        for _ in range(n_iter_rounds):
             diff = safe.unsqueeze(0) - safe.unsqueeze(1)
             dist = torch.norm(diff, dim=2)
             colliding = (dist < threshold) & (dist > 1e-6)
@@ -844,15 +869,16 @@ class GLIDEPlanner:
         
         # Base mass from goal distance
         base_mass = self.mass_max - (self.mass_max - self.mass_min) * normalized_dist
-        
-        # Boost mass when near obstacles (so agents resist being pushed into corners)
-        obstacle_proximity = self._compute_obstacle_proximity(positions)  # [N], 0=far, 1=close
-        
-        # Mass boost: up to 5x when very close to obstacles (strong resistance)
-        obstacle_boost = 1.0 + 4.0 * obstacle_proximity  # 1.0 to 5.0
-        
-        mass = base_mass * obstacle_boost
-        
+
+        # Boost mass when near obstacles (so agents resist being pushed into corners).
+        # For a true Uniform-Mass ablation, this boost is disabled; otherwise up to 5x.
+        if self.use_obstacle_mass_boost:
+            obstacle_proximity = self._compute_obstacle_proximity(positions)  # [N], 0=far, 1=close
+            obstacle_boost = 1.0 + 4.0 * obstacle_proximity  # 1.0 to 5.0
+            mass = base_mass * obstacle_boost
+        else:
+            mass = base_mass
+
         return mass
 
     def _compute_sdf_gradient(self, env, pos: torch.Tensor, eps: float = 0.01) -> torch.Tensor:
@@ -1108,30 +1134,24 @@ class GLIDEPlanner:
 
     def _count_collisions(self, paths_l: List[torch.Tensor]) -> int:
         """
-        Count number of collisions in trajectories.
+        Count number of inter-agent collisions in trajectories.
 
-        Matches MMD's inference_multi_agent.py collision counting EXACTLY:
-        - Only counts INTER-AGENT collisions (robot-robot)
-        - Does NOT count obstacle collisions (FM rails are already collision-free)
-        - Uses threshold: 2.0 × robot_radius 
-
-        This is different from check_rr_collisions (2.1 × radius) used during planning.
+        Matches the threshold used in the GLIDE-Parallel and SOTA comparison
+        experiments so reported numbers are consistent across all experiments
+        in the paper. Obstacle collisions are not counted here (FM rails are
+        already obstacle-aware and the certifier backtracks obstacle-unsafe
+        moves at planning time).
         """
         num_collisions = 0
+        collision_threshold = 1.0 * self.robot_radius  # 0.05m
 
-        
-        collision_threshold = 1.0 *self.robot_radius  # 0.10m
-
-        # Get actual trajectory length 
         traj_len = paths_l[0].shape[0] if paths_l else 0
-
- 
         for t in range(traj_len):
             positions_t = torch.stack([path[t, :2] for path in paths_l])
             diff = positions_t.unsqueeze(1) - positions_t.unsqueeze(0)
             dist = torch.norm(diff, dim=2)
             collisions = (dist < collision_threshold) & (dist > 1e-6)
-            num_collisions += torch.sum(collisions).item() // 2
+            num_collisions += int(torch.sum(collisions).item() // 2)
 
         return num_collisions
 

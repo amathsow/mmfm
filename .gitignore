@@ -283,12 +283,17 @@ optimizer_state.pth
 scheduler_state.pth
 training_state.pkl
 
-# Comparison and evaluation results  
+# Comparison and evaluation results
 comparison_results_*/
 fm_ode_results/
 glide_parallel_comparison_results/
+ablation_results/
 evaluation_*/
 metrics_*/
+
+# Demos are tracked (override any earlier wildcard rule)
+!demos/
+!demos/**
 
 # Large datasets (if any get downloaded)
 data/

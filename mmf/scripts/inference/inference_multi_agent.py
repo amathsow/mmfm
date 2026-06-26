@@ -100,6 +100,13 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         # Paper figure generation (for GLIDE)
         'generate_paper_figures': getattr(test_config, 'generate_paper_figures', False),
         'paper_figures_dir': getattr(test_config, 'paper_figures_dir', None),
+        # GLIDE ablation knobs
+        'mass_ratio':              getattr(test_config, 'mass_ratio',              10.0),
+        'scp_iters':               getattr(test_config, 'scp_iters',               4),
+        'use_scp':                 getattr(test_config, 'use_scp',                 True),
+        'use_certifier':           getattr(test_config, 'use_certifier',           True),
+        'certifier_iter_push':     getattr(test_config, 'certifier_iter_push',     True),
+        'use_obstacle_mass_boost': getattr(test_config, 'use_obstacle_mass_boost', True),
     }
     # ============================
     # Create results dir
@@ -336,7 +343,7 @@ if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
     test_config_single_tile.num_agents = 20
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "GLIDE-Parallel"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
+    test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"
     test_config_single_tile.stagger_start_time_dt = 0
     test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes
@@ -355,22 +362,23 @@ if __name__ == '__main__':
     if example_type == "single_tile":
         # Choose the model to use. A model is for a map/robot combination.
         #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
-        test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
-        #test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
+        #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
+        test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         #test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
 
         # Choose starts and goals.
         test_config_single_tile.agent_skeleton_l = [[[0, 0]]] * test_config_single_tile.num_agents
         torch.random.manual_seed(10)
-        # Option 1: Circle formation (deterministic) - HARDER TEST: agents swap through center
-        test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-            get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.8)
-        # Option 2: Random starts and goals
+        # Option 1: Circle formation - r=0.45 fits inside Highways corridors (matches
+        # MMD's EnvHighways2DRobotPlanarDiskSmallCircle inner ring).
         # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-        #     get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
-        #                                      EnvConveyor2D,
-        #                                      tensor_args,
-        #                                      margin=0.15)
+        #     get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.45)
+        # Option 2: Random starts and goals
+        test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
+            get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
+                                             EnvHighways2D,
+                                             tensor_args,
+                                             margin=0.15)
         # Option 3: Boundary formation
         # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
         #     get_start_goal_pos_boundary(test_config_single_tile.num_agents, 0.85)
