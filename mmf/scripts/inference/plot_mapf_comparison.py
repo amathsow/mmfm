@@ -69,11 +69,11 @@ METRICS = [
 ]
 
 METHOD_STYLES = {
-    "MMF:GLIDE+FlowMatching":          dict(color="#1a6faf", marker="o",  linewidth=2.0, linestyle="-",  label="GLIDE (ours)"),
-    "MMF:GLIDE-Parallel+FlowMatching": dict(color="#5aace0", marker="s",  linewidth=2.0, linestyle="-",  label="GLIDE-Parallel (ours)"),
-    "MMF:PP+FlowMatching":             dict(color="#e87d2b", marker="^",  linewidth=1.5, linestyle="-",  label="PP + FM"),
-    "MMD:ECBS+MPD":                    dict(color="#c62b2b", marker="s",  linewidth=1.5, linestyle="--", label="ECBS + MPD"),
-    "MMD:PP+MPD":                      dict(color="#2e9e44", marker="D",  linewidth=1.5, linestyle="--", label="PP + MPD"),
+    "MMF:GLIDE+FlowMatching":          dict(color="#1a6faf", marker="o",  markersize=8, linewidth=2.4, linestyle="-",  label="GLIDE (ours)"),
+    "MMF:GLIDE-Parallel+FlowMatching": dict(color="#5aace0", marker="s",  markersize=7, linewidth=2.0, linestyle="-",  label="GLIDE-Parallel (ours)"),
+    "MMF:PP+FlowMatching":             dict(color="#e87d2b", marker="^",  markersize=7, linewidth=1.8, linestyle="-",  label="PP + FM"),
+    "MMD:ECBS+MPD":                    dict(color="#c62b2b", marker="s",  markersize=7, linewidth=1.8, linestyle="--", label="ECBS + MMD"),
+    "MMD:PP+MPD":                      dict(color="#2e9e44", marker="D",  markersize=6, linewidth=1.8, linestyle="--", label="PP + MMD"),
 }
 METHOD_ORDER = [
     "MMF:GLIDE+FlowMatching",
@@ -124,10 +124,12 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
     n_rows = len(present_envs)
     n_cols = len(present_metrics)
 
+    # Wider per-column footprint so the row of subplots is as wide as the legend
     fig, axes = plt.subplots(
         nrows=n_rows, ncols=n_cols,
-        figsize=(2.8 * n_cols, 2.0 * n_rows),
+        figsize=(3.6 * n_cols, 2.3 * n_rows),
         squeeze=False,
+        gridspec_kw={'wspace': 0.35, 'hspace': 0.30},
     )
 
     for row_idx, env in enumerate(present_envs):
@@ -163,29 +165,38 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
 
             all_x = sorted(df_env["num_agents"].dropna().unique().astype(int).tolist())
             ax.set_xticks(all_x)
-            ax.set_xticklabels([str(v) for v in all_x], fontsize=6)
-            ax.set_xlabel("# agents", fontsize=8)
-            ax.tick_params(labelsize=7)
+            ax.set_xticklabels([str(v) for v in all_x], fontsize=11)
+            # Only put the x-axis label on the bottom row
+            if row_idx == len(present_envs) - 1:
+                ax.set_xlabel("# agents", fontsize=12)
+            ax.tick_params(labelsize=11)
             ax.grid(True, linestyle="--", alpha=0.4)
             ax.spines["top"].set_visible(False)
             ax.spines["right"].set_visible(False)
 
             if row_idx == 0:
-                ax.set_title(col_title, fontsize=10, fontweight="bold", pad=6)
+                ax.set_title(col_title, fontsize=13, fontweight="bold", pad=14)
 
             if col_idx == 0:
-                ax.set_ylabel(y_label, fontsize=8)
+                ax.set_ylabel(y_label, fontsize=12)
                 icon_path = ENV_ICONS.get(env, "")
                 if icon_path and os.path.exists(icon_path):
                     from matplotlib.image import imread
                     from mpl_toolkits.axes_grid1.inset_locator import inset_axes as _inset
                     img = imread(icon_path)
-                    axins = _inset(ax, width="30%", height="45%", loc="upper left")
+                    # Position inset with a small margin from the left edge so the
+                    # title doesn't overflow into the y-axis area.
+                    axins = _inset(
+                        ax, width="100%", height="100%",
+                        bbox_to_anchor=(0.08, 0.45, 0.28, 0.45),
+                        bbox_transform=ax.transAxes,
+                        borderpad=0,
+                    )
                     axins.imshow(img)
                     axins.axis("off")
-                    axins.set_title(f"{env_label} Map", fontsize=6, fontweight="bold", pad=2)
+                    axins.set_title(f"{env_label} Map", fontsize=7, fontweight="bold", pad=2)
 
-    # Shared legend
+    # Shared legend (bold labels)
     handles, labels = [], []
     for method in methods:
         style = _method_style(method)
@@ -195,16 +206,20 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = ""):
         labels.append(label)
 
     fig.tight_layout()
-    fig.legend(
+    # Legend clearance scales with number of rows (shorter figures need more headroom)
+    legend_y = 1.04 + 0.04 * max(0, 3 - n_rows)
+    leg = fig.legend(
         handles, labels,
         loc="upper center",
-        ncol=min(len(methods), 3),
-        bbox_to_anchor=(0.5, 1.04),
-        fontsize=8,
+        ncol=min(len(methods), 5),
+        bbox_to_anchor=(0.5, legend_y),
+        fontsize=12,
         frameon=True,
     )
-    fig.subplots_adjust(top=0.88)
-    fig.savefig(out_png, dpi=300, bbox_inches="tight")
+    for txt in leg.get_texts():
+        txt.set_fontweight("bold")
+    fig.subplots_adjust(top=0.86)
+    fig.savefig(out_png, dpi=400, bbox_inches="tight")
     plt.close(fig)
     print(f"Saved: {out_png}")
 

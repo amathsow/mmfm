@@ -491,7 +491,10 @@ def plot_results(csv_path: str, out_png: str = ''):
                     from matplotlib.image import imread
                     from mpl_toolkits.axes_grid1.inset_locator import inset_axes
                     img = imread(icon_path)
-                    axins = inset_axes(ax, width='55%', height='55%', loc='center')
+                    axins = inset_axes(ax, width='65%', height='65%',
+                                       loc='lower center',
+                                       bbox_to_anchor=(0, -0.02, 1, 1),
+                                       bbox_transform=ax.transAxes)
                     axins.imshow(img)
                     axins.axis('off')
                     axins.set_title(f"{ENV_LABELS.get(env, env)} Map",
@@ -510,12 +513,13 @@ def plot_results(csv_path: str, out_png: str = ''):
 
     leg = fig.legend(handles, [h.get_label() for h in handles],
                loc='upper center', ncol=len(handles),
-               bbox_to_anchor=(0.5, 1.02), fontsize=7, frameon=True)
+               bbox_to_anchor=(0.5, 1.03), fontsize=7, frameon=True)
     for text in leg.get_texts():
         text.set_fontweight('bold')
 
-    fig.tight_layout()
-    fig.savefig(out_png, dpi=300, bbox_inches='tight')
+    fig.tight_layout(pad=0.4, w_pad=0.6, h_pad=0.4)
+    fig.subplots_adjust(top=0.95)
+    fig.savefig(out_png, dpi=300, bbox_inches='tight', pad_inches=0.02)
     plt.close(fig)
     print(f"Saved: {out_png}")
 
