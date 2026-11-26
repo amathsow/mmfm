@@ -182,24 +182,17 @@ python mmf/scripts/inference/launch_glide_parallel_comparison_experiment.py
 python mmf/scripts/inference/plot_glide_parallel_comparison.py --latest
 ```
 
-Run the 3×3 composed-map comparison for seeds 0–4 and fleets of 20, 30,
-and 50 robots.
+Run any of the following commands for a 3×3 map with 20 robots and one seed.
 
 ```bash
-for agents in 20 30 50; do
-  for seed in 0 1 2 3 4; do
-    START_SEED="$seed" GLIDE_VARIANT=GLIDE \
-      python experiments_multitile/sweep_tiles.py 3x3 1 "$agents"
-    START_SEED="$seed" GLIDE_VARIANT=GLIDE-Parallel \
-      python experiments_multitile/sweep_tiles.py 3x3 1 "$agents"
-    START_SEED="$seed" python experiments_multitile/sweep_mmd_tiles.py 3x3 ECBS 1 "$agents"
-  done
-done
+GLIDE_VARIANT=GLIDE python experiments_multitile/sweep_tiles.py 3x3 1 20
+GLIDE_VARIANT=GLIDE-Parallel python experiments_multitile/sweep_tiles.py 3x3 1 20
+python experiments_multitile/sweep_mmd_tiles.py 3x3 ECBS 1 20
 ```
 
-Use the per-trial CSVs under `comparison_results/revision/` for the
-composed-map table. Report success over all five seeds and the mean and sample
-standard deviation of planning time for settings where every seed succeeds.
+The final arguments select the number of seeds and the fleet size. Set
+`START_SEED` to choose the first seed. The runners save per-trial CSVs under
+`comparison_results/revision/`.
 
 ### Experiment 4 — Learned and classical baselines
 
