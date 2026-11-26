@@ -3,20 +3,17 @@ License: MIT (c) 2025, Amath SOW
 """
 import os
 import time
-from datetime import datetime
 from pathlib import Path
 
 import torch
 from einops._torch_specific import allow_ops_in_compiled_graph
 from torch_robotics import environments
-from torch_robotics.environments import EnvHighways2D
 from torch_robotics.torch_utils.torch_utils import get_torch_device
 from torch_robotics.trajectory.metrics import (
     compute_average_acceleration_from_pos_vel,
     compute_path_length_from_pos,
 )
 
-from mmf.common import get_start_goal_pos_random_in_env
 from mmf.common.experiments import (
     MultiAgentPlanningSingleTrialConfig,
     MultiAgentPlanningSingleTrialResult,
@@ -365,74 +362,3 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
                                  animation_duration=10)
     elif len(paths_l) > 0:
         print(f"{YELLOW}Skipping render: only {len(paths_l)}/{num_agents} agents have paths{RESET}")
-
-if __name__ == '__main__':
-    test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
-    test_config_single_tile.num_agents = 20
-    test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "GLIDE"
-    test_config_single_tile.single_agent_planner_class = "FlowMatching"
-    test_config_single_tile.stagger_start_time_dt = 0
-    test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes
-    test_config_single_tile.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    test_config_single_tile.render_animation = True
-
-    # Paper figure generation (set to True to generate 5 images for paper illustration)
-    test_config_single_tile.generate_paper_figures = False
-    test_config_single_tile.paper_figures_dir = None
-
-    example_type = "single_tile"
-    #example_type = "multi_tile"
-    # ============================
-    # Single tile.
-    # ============================
-    if example_type == "single_tile":
-        # Choose the model to use. A model is for a map/robot combination.
-        #test_config_single_tile.global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
-        #test_config_single_tile.global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
-        test_config_single_tile.global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
-        #test_config_single_tile.global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
-
-        # Choose starts and goals.
-        test_config_single_tile.agent_skeleton_l = [[[0, 0]]] * test_config_single_tile.num_agents
-        torch.random.manual_seed(10)
-        # Option 1: Circle formation - r=0.45 fits inside Highways corridors (matches
-        # MMD's EnvHighways2DRobotPlanarDiskSmallCircle inner ring).
-        # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-        #     get_start_goal_pos_circle(test_config_single_tile.num_agents, 0.45)
-        # Option 2: Random starts and goals
-        test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-            get_start_goal_pos_random_in_env(test_config_single_tile.num_agents,
-                                             EnvHighways2D,
-                                             tensor_args,
-                                             margin=0.15)
-        # Option 3: Boundary formation
-        # test_config_single_tile.start_state_pos_l, test_config_single_tile.goal_state_pos_l = \
-        #     get_start_goal_pos_boundary(test_config_single_tile.num_agents, 0.85)
-        print("Starts:", test_config_single_tile.start_state_pos_l)
-        print("Goals:", test_config_single_tile.goal_state_pos_l)
-
-        run_multi_agent_trial(test_config_single_tile)
-        print(GREEN, 'OK.', RESET)
-
-    # ============================
-    # Multiple tiles example.
-    # ============================
-    if example_type == "multi_tile":
-        test_config_multiple_tiles = test_config_single_tile
-        test_config_multiple_tiles.num_agents = 4
-        test_config_multiple_tiles.stagger_start_time_dt = 0
-        test_config_multiple_tiles.global_model_ids = \
-            [['EnvEmptyNoWait2D-RobotPlanarDisk', 'EnvEmptyNoWait2D-RobotPlanarDisk']]
-
-        test_config_multiple_tiles.agent_skeleton_l = [[[0, 0], [0, 1]],
-                                                       [[0, 1], [0, 0]],
-                                                       [[0, 0], [0, 1]],
-                                                       [[0, 1], [0, 0]]]
-        test_config_multiple_tiles.start_state_pos_l, test_config_multiple_tiles.goal_state_pos_l = \
-            (torch.tensor([[0, 0.8], [0, 0.3], [0, -0.3], [0, -0.8]], **tensor_args),
-             torch.tensor([[0, -0.8], [0, -0.3], [0, 0.3], [0, 0.8]], **tensor_args))
-        print(test_config_multiple_tiles.start_state_pos_l)
-        test_config_multiple_tiles.multi_agent_planner_class = "GLIDE"
-        run_multi_agent_trial(test_config_multiple_tiles)
-        print(GREEN, 'OK.', RESET)

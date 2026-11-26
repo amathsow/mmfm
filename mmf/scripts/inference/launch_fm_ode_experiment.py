@@ -6,7 +6,7 @@ Compares three FM ODE solvers and DDPM at equivalent step budgets:
   FM Solvers : Euler, RK4, RK45  (swept over n_flow_steps = 5,10,15,25)
   DDPM       : run at its trained n_diffusion_steps (equivalent step count)
   Metrics    : Success Rate (SR) and Planning Time
-  Envs       : EnvEmpty2D, EnvConveyor2D, EnvHighways2D
+  Envs       : EnvEmpty2D, EnvHighways2D
 
 Key hypotheses:
   1. FM Euler matches RK4/RK45 at every step budget (OT-CFM near-straight paths).
@@ -47,7 +47,6 @@ sys.path.insert(0, os.path.join(MMFM_ROOT, 'mmd'))
 
 ENVIRONMENTS = [
     'EnvEmpty2D-RobotPlanarDisk',
-    'EnvConveyor2D-RobotPlanarDisk',
     'EnvHighways2D-RobotPlanarDisk',
 ]
 
@@ -564,7 +563,7 @@ def main():
     run_ddpm = not args.no_ddpm
 
     if args.test:
-        environments = ['EnvConveyor2D-RobotPlanarDisk']
+        environments = ['EnvEmpty2D-RobotPlanarDisk']
         solvers      = ['euler', 'rk4']
         n_steps_l    = [5, 10]
         n_pairs      = 2

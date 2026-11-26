@@ -3,9 +3,9 @@ GLIDE vs GLIDE-Parallel Comparison Experiment.
 
 Compares the sequential and vectorized GLIDE planners across:
   - EnvConveyor2D  (random placement)
-  - EnvHighways2D  (circle / small-circle placement)
+  - EnvEmpty2D     (random placement)
 
-Agent counts: 10, 20, 30, 40, 50
+Agent counts: 10, 20, 30, 40, 45
 
 Run from MMFM root:
   python mmf/scripts/inference/launch_glide_parallel_comparison_experiment.py
@@ -86,11 +86,6 @@ ENV_CONFIGS = {
         'placement': 'random',
         'env_class': 'EnvConveyor2D',
     },
-    'EnvHighways2D-RobotPlanarDisk': {
-        'model_ids': [['EnvHighways2D-RobotPlanarDisk']],
-        'placement': 'circle',
-        'radius': 0.5,
-    },
 }
 
 
@@ -128,18 +123,13 @@ def run_glide_comparison(
     from mmf.common.experiments import MultiAgentPlanningExperimentConfig as MMFExperimentConfig
     from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig as MMFTrialConfig
     from mmf.common.experiments.experiment_utils import combine_and_save_results_for_experiment as combine_mmf_results
-    from mmf.common import get_start_goal_pos_circle, get_start_goal_pos_random_in_env
+    from mmf.common import get_start_goal_pos_random_in_env
     from torch_robotics.environments.env_empty_2d     import EnvEmpty2D
     from torch_robotics.environments.env_conveyor_2d  import EnvConveyor2D
-    from torch_robotics.environments.env_highways_2d  import EnvHighways2D
-    import torch
-
-    _tensor_args = {'dtype': torch.float32, 'device': 'cuda'}
-
-    ENV_CLASS_LOOKUP = {
-        'EnvEmpty2D':    EnvEmpty2D,
+    tensor_args = mmf_module.tensor_args
+    env_classes = {
+        'EnvEmpty2D': EnvEmpty2D,
         'EnvConveyor2D': EnvConveyor2D,
-        'EnvHighways2D': EnvHighways2D,
     }
 
     base_time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
@@ -175,18 +165,12 @@ def run_glide_comparison(
                     global_model_ids  = env_cfg['model_ids']
                     agent_skeleton_l  = [[[0, 0]]] * num_agents
 
-                    if env_cfg['placement'] == 'circle':
-                        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(
-                            num_agents, env_cfg['radius']
-                        )
-                    else:  # random
-                        env_class = ENV_CLASS_LOOKUP[env_cfg['env_class']]
-                        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(
-                            num_agents=num_agents,
-                            env_class=env_class,
-                            tensor_args=_tensor_args,
-                            margin=0.15,
-                        )
+                    start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(
+                        num_agents=num_agents,
+                        env_class=env_classes[env_cfg['env_class']],
+                        tensor_args=tensor_args,
+                        margin=0.15,
+                    )
 
                     trial_config = MMFTrialConfig()
                     trial_config.time_str                = planner_time_str
@@ -305,7 +289,6 @@ if __name__ == "__main__":
 
     stagger_start_time_dt = 0
 
-    ALL_ENVS    = list(ENV_CONFIGS.keys())
     ALL_PLANNERS = ['GLIDE', 'GLIDE-Parallel']
 
     if args.test:
@@ -326,7 +309,7 @@ if __name__ == "__main__":
         planners                  = ALL_PLANNERS
         experiment_instance_names = ['EnvEmpty2D-RobotPlanarDisk', 'EnvConveyor2D-RobotPlanarDisk']
         num_agents_test           = [10, 20, 30, 40, 45]
-        num_trials_per_combination = 10
+        num_trials_per_combination = 20
         runtime_limit             = 60 * 15  # 15 min per trial (N=50 can be slow)
         render_animation          = False
 

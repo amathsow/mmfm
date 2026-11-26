@@ -28,4 +28,4 @@ python -c "import mmd; print('✅ mmd imported successfully')" || echo "❌ mmd 
 python -c "from experiment_launcher import single_experiment_yaml; print('✅ experiment_launcher imported successfully')" || echo "❌ experiment_launcher import failed"
 
 echo "🎉 Setup complete! You can now run:"
-echo "   python mmf/scripts/inference/inference_multi_agent.py"
+echo "   python mmf/scripts/inference/launch_mapf_comparison_experiment.py --help"

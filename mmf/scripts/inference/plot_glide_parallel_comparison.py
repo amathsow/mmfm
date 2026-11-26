@@ -17,7 +17,6 @@ import argparse
 from glob import glob
 from typing import Optional
 
-import numpy as np
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
@@ -102,6 +101,10 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = "GLIDE vs GLIDE-Paral
     for row_idx, env in enumerate(present_envs):
         df_env = df[df["environment"] == env]
         env_label = ENV_LABELS.get(env, env)
+        success = df_env.pivot_table(index="num_agents", columns="planner",
+                                     values="success_rate", aggfunc="min")
+        complete = success.reindex(columns=PLANNER_ORDER).eq(1.0).all(axis=1)
+        timed_counts = complete.index[complete]
 
         for col_idx, (col, col_title, y_label, ylim) in enumerate(present_metrics):
             ax = axes[row_idx][col_idx]
@@ -111,9 +114,9 @@ def plot_grid(df: pd.DataFrame, out_png: str, title: str = "GLIDE vs GLIDE-Paral
                 if df_p.empty or col not in df_p.columns:
                     continue
 
-                # For non-SR metrics, only show points where SR == 1.0
-                if col != "success_rate" and "success_rate" in df_p.columns:
-                    df_p = df_p[df_p["success_rate"] == 1.0]
+                # The paper compares times only where both planners solve every trial.
+                if col == "avg_planning_time":
+                    df_p = df_p[df_p["num_agents"].isin(timed_counts)]
                 if df_p.empty:
                     continue
 

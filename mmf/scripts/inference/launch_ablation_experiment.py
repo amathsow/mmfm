@@ -1,7 +1,7 @@
 """
 GLIDE Ablation Study Experiment.
 
-Compares four variants of GLIDE on EnvHighways2D (random placement)
+Compares four variants of GLIDE on Conveyor (random and circle placements)
 to isolate the contribution of each coordination component:
 
   - GLIDE (full)   : mass_ratio=10, SCP on, certifier on
@@ -113,24 +113,9 @@ def _set_trial_seed(num_agents, trial_idx):
 
 # ── experiment ────────────────────────────────────────────────────────────────
 
-# Placement configurations:
-#   - random   -> Conveyor, random start/goal sampling
-#   - circle   -> Empty, tight circle (r=0.6) to stress symmetric swap
-PLACEMENT_CONFIGS = {
-    'random': {
-        'instance_name':    'EnvHighways2D-RobotPlanarDisk',
-        'env_class_name':   'EnvHighways2D',
-        'global_model_ids': [['EnvHighways2D-RobotPlanarDisk']],
-    },
-    'circle': {
-        'instance_name':    'EnvConveyor2D-RobotPlanarDisk',
-        'env_class_name':   'EnvConveyor2D',
-        'global_model_ids': [['EnvConveyor2D-RobotPlanarDisk']],
-        # r=0.85: spacing at N=35 is 0.152 > 0.15 validation threshold,
-        # while MMD uses 0.8 (which caps at N=33).
-        'radius':           0.85,
-    },
-}
+PLACEMENTS = ('random', 'circle')
+CONVEYOR_MODEL = 'EnvConveyor2D-RobotPlanarDisk'
+CONVEYOR_CIRCLE_RADIUS = 0.85
 
 
 def run_ablation(
@@ -167,27 +152,11 @@ def run_ablation(
     from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig as MMFTrialConfig
     from mmf.common.experiments.experiment_utils import combine_and_save_results_for_experiment as combine_mmf_results
     from mmf.common import get_start_goal_pos_random_in_env, get_start_goal_pos_circle
-    from torch_robotics.environments.env_highways_2d    import EnvHighways2D
-    from torch_robotics.environments.env_empty_2d       import EnvEmpty2D
-    from torch_robotics.environments.env_conveyor_2d    import EnvConveyor2D
-    from torch_robotics.environments.env_drop_region_2d import EnvDropRegion2D
-    import torch
+    from torch_robotics.environments import EnvConveyor2D
+    tensor_args = mmf_module.tensor_args
 
-    _tensor_args = {'dtype': torch.float32, 'device': 'cuda'}
-    ENV_CLASS_LOOKUP = {
-        'EnvHighways2D':   EnvHighways2D,
-        'EnvEmpty2D':      EnvEmpty2D,
-        'EnvConveyor2D':   EnvConveyor2D,
-        'EnvDropRegion2D': EnvDropRegion2D,
-    }
-
-    pcfg = PLACEMENT_CONFIGS[placement]
-    instance_name    = pcfg['instance_name']
-    env_class        = ENV_CLASS_LOOKUP[pcfg['env_class_name']]
-    global_model_ids = pcfg['global_model_ids']
-    circle_radius    = pcfg.get('radius', 0.8)
-    inner_radius     = pcfg.get('inner_radius', None)
-    outer_radius     = pcfg.get('outer_radius', None)
+    instance_name = CONVEYOR_MODEL
+    global_model_ids = [[CONVEYOR_MODEL]]
 
     base_time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
     variant_experiment_configs = {}
@@ -221,26 +190,14 @@ def run_ablation(
                 _set_trial_seed(num_agents, trial_idx)
 
                 if placement == 'circle':
-                    if inner_radius is not None and outer_radius is not None:
-                        # Dual-ring placement: first 10 agents on inner ring, rest on outer ring
-                        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(
-                            min(num_agents, 10), radius=inner_radius,
-                        )
-                        if num_agents > 10:
-                            more_s, more_g = get_start_goal_pos_circle(
-                                num_agents - 10, radius=outer_radius,
-                            )
-                            start_state_pos_l += more_s
-                            goal_state_pos_l  += more_g
-                    else:
-                        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(
-                            num_agents, circle_radius,
-                        )
+                    start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(
+                        num_agents, radius=CONVEYOR_CIRCLE_RADIUS,
+                    )
                 else:
                     start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(
                         num_agents=num_agents,
-                        env_class=env_class,
-                        tensor_args=_tensor_args,
+                        env_class=EnvConveyor2D,
+                        tensor_args=tensor_args,
                         margin=0.15,
                     )
 
@@ -404,8 +361,8 @@ if __name__ == "__main__":
     parser.add_argument('--agents',   type=str, default=None,
                         help='Comma-separated agent counts (e.g., "10,20,30")')
     parser.add_argument('--placement', type=str, default='random',
-                        choices=list(PLACEMENT_CONFIGS.keys()),
-                        help='Start/goal placement: random (Highways) or circle (Empty)')
+                        choices=PLACEMENTS,
+                        help='Start/goal placement on Conveyor')
     parser.add_argument('--gpu',      type=int, default=0, help='GPU ID')
     args = parser.parse_args()
 
@@ -424,7 +381,7 @@ if __name__ == "__main__":
     else:
         variants                   = ALL_VARIANTS
         num_agents_test            = [5, 10, 15, 20, 25, 30, 35, 40]
-        num_trials_per_combination = 10
+        num_trials_per_combination = 20
         runtime_limit              = 60 * 10    # 10 min per trial
         render_animation           = False
 
@@ -434,10 +391,9 @@ if __name__ == "__main__":
         num_agents_test = [int(a.strip()) for a in args.agents.split(',')]
 
     placement = args.placement
-    pcfg = PLACEMENT_CONFIGS[placement]
 
     print(f"\n{'='*80}")
-    print(f"GLIDE Ablation Experiment — {pcfg['instance_name']}, {placement} placement")
+    print(f"GLIDE Ablation Experiment — {CONVEYOR_MODEL}, {placement} placement")
     print(f"{'='*80}")
     print(f"  Variants:     {variants}")
     print(f"  Agent counts: {num_agents_test}")
@@ -467,4 +423,4 @@ if __name__ == "__main__":
     print(f"\n{'='*80}")
     print("All variants complete. Collecting results...")
     print(f"{'='*80}")
-    collect_and_combine_results(cfgs, run_dir, pcfg['instance_name'])
+    collect_and_combine_results(cfgs, run_dir, CONVEYOR_MODEL)

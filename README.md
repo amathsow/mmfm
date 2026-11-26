@@ -146,65 +146,95 @@ python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
   --test --mmf-only --envs EnvEmpty2DRobotPlanarDiskCircle --agents 2
 ```
 
-### 4.1 GLIDE vs GLIDE-Parallel
+### Experiment 1 — FM and ODE solver ablation
+
+Run `launch_fm_ode_experiment.py` for Euler, RK4, and RK45 on Empty and
+Highways. The default uses 50 start–goal pairs, 64 candidates per pair,
+step budgets of 5, 10, 15, and 25, and the 25-step DDPM reference. The
+runner saves the CSV and figure under `fm_ode_results/`.
 
 ```bash
-python mmf/scripts/inference/launch_glide_parallel_comparison_experiment.py --test
+python mmf/scripts/inference/launch_fm_ode_experiment.py
 ```
 
-Outputs:
-- `results/`
-- `glide_parallel_comparison_results/`
+### Experiment 2 — Mass, SCP, and safety certifier
 
-### 4.2 FM ODE solver ablation
+Run all four coordination variants on Conveyor with 20 trials per setting
+and a 600-second limit. The agent counts below match the plotted panels.
 
 ```bash
-python mmf/scripts/inference/launch_fm_ode_experiment.py --test --no-ddpm
+python mmf/scripts/inference/launch_ablation_experiment.py \
+  --placement random --agents 5,10,20,25,30
+python mmf/scripts/inference/launch_ablation_experiment.py \
+  --placement circle --agents 5,10,15,20,25,30
 ```
 
-Outputs:
-- `fm_ode_results/`
+Use `plot_ablation.py --csv PATH` on each run's `ablation_combined.csv`
+under `ablation_results/`.
 
-### 4.3 MAPF comparison
+### Experiment 3 — GLIDE variants and composed maps
 
-Run the learned planners and the diffusion cross-ablation with shared
-start–goal instances. Use `--placement circle` for symmetric swaps.
+Run the single-map variant comparison on Empty and Conveyor with 10, 20,
+30, 40, and 45 robots, 20 trials per setting, and a 900-second limit.
+
+```bash
+python mmf/scripts/inference/launch_glide_parallel_comparison_experiment.py
+python mmf/scripts/inference/plot_glide_parallel_comparison.py --latest
+```
+
+Run the 3×3 composed-map comparison for seeds 0–4 and fleets of 20, 30,
+and 50 robots.
+
+```bash
+for agents in 20 30 50; do
+  for seed in 0 1 2 3 4; do
+    START_SEED="$seed" GLIDE_VARIANT=GLIDE \
+      python experiments_multitile/sweep_tiles.py 3x3 1 "$agents"
+    START_SEED="$seed" GLIDE_VARIANT=GLIDE-Parallel \
+      python experiments_multitile/sweep_tiles.py 3x3 1 "$agents"
+    START_SEED="$seed" python experiments_multitile/sweep_mmd_tiles.py 3x3 ECBS 1 "$agents"
+  done
+done
+```
+
+Use the per-trial CSVs under `comparison_results/revision/` for the
+composed-map table. Report success over all five seeds and the mean and sample
+standard deviation of planning time for settings where every seed succeeds.
+
+### Experiment 4 — Learned and classical baselines
+
+Run the learned comparison for 5–30 robots in increments of five, with 20
+trials per setting and a 900-second limit. The MMD planner named `GLIDE`
+pairs diffusion rails with the SCP coordinator.
 
 ```bash
 python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
   --placement random --trials 20 \
   --mmf-planners GLIDE,GLIDE-Parallel,PP --mmd-planners ECBS,PP,GLIDE
+python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
+  --placement circle --trials 20 \
+  --envs EnvEmpty2DRobotPlanarDiskCircle,EnvConveyor2DRobotPlanarDiskCircle \
+  --mmf-planners GLIDE,GLIDE-Parallel,PP --mmd-planners ECBS,PP,GLIDE
 ```
 
-Select the classical baselines by their planner names.
+Use `plot_mapf_comparison.py --csv PATH` on each placement's CSV in
+`comparison_results/`. For the classical table, run 30 robots over 10 trials
+on Empty, Highways, and Conveyor with random placement, plus Conveyor with
+circle placement.
 
 ```bash
 python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
-  --mmf-only --placement random --mmf-planners GLIDE-RRT,ORCA
+  --mmf-only --placement random --agents 30 --trials 10 \
+  --mmf-planners GLIDE,GLIDE-Parallel,GLIDE-RRT,ORCA
+python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
+  --mmf-only --placement circle --agents 30 --trials 10 \
+  --envs EnvConveyor2DRobotPlanarDiskCircle \
+  --mmf-planners GLIDE,GLIDE-Parallel,GLIDE-RRT,ORCA
 ```
 
-RRT+SCP keeps its classical rails when an agent stalls.
-
-Trial outputs are saved under `results/` and `mmd/scripts/inference/results/`.
-The launcher writes the combined CSV under `comparison_results/`.
-
-```bash
-python mmf/scripts/inference/plot_mapf_comparison.py --csv comparison_results/<file>.csv
-```
-
-### 4.4 Composed maps
-
-These examples run one seed with five robots on a 3-by-3 map. Both scripts
-also accept `2x2` and multiple agent counts. Set `START_SEED` to choose the
-first seed.
-
-```bash
-python experiments_multitile/sweep_tiles.py 3x3 1 5
-GLIDE_VARIANT=GLIDE-Parallel python experiments_multitile/sweep_tiles.py 3x3 1 5
-python experiments_multitile/sweep_mmd_tiles.py 3x3 ECBS 1 5
-```
-
-The sweeps write per-trial CSVs under `comparison_results/revision/`.
+The comparison launcher saves trial outputs in `results/` and, for diffusion
+baselines, in `mmd/scripts/inference/results/`. It writes aggregate CSVs to
+`comparison_results/`.
 
 ## 5) Credits and References
 
