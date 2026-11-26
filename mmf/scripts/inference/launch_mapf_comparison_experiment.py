@@ -3,15 +3,9 @@ MAPF comparison experiment (MMFM):
 
 Compare multiple multi-agent planners using Flow Matching (MMF) against MMD baselines.
 
-MMF (single-agent: FlowMatching):
-- GLIDE     Generative Learned Inertial Decoupled Execution
-- GLIDE-MPC GLIDE with Model Predictive Control
-- PP        Prioritized Planning with FM
-- PaPS      Priority and Path Search with FM
+MMF planners: GLIDE, GLIDE-Parallel, PP, GLIDE-RRT and ORCA.
 
-MMD baselines (single-agent: MPD):
-- PP      Prioritized Planning with Diffusion
-- ECBS    Enhanced Conflict-Based Search with Diffusion
+MMD planners: PP, ECBS and GLIDE with diffusion rails.
 
 Run from MMFM root:
   python mmf/scripts/inference/launch_mapf_comparison_experiment.py
@@ -22,11 +16,12 @@ Run from MMFM root:
 # Standard imports (keep this script lightweight: it just launches experiments and aggregates CSVs).
 import os
 import sys
+import textwrap
 from datetime import datetime
-import time
 from pathlib import Path
+import time
 import subprocess
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import multiprocessing
 import importlib.util
 
@@ -43,11 +38,6 @@ sys.path.insert(0, MMFM_ROOT)
 sys.path.insert(0, MMD_ROOT)
 sys.path.insert(0, MMF_ROOT)
 
-# Project includes.
-from mmd.common.experiments import MultiAgentPlanningExperimentConfig
-from mmd.common.experiments.experiment_utils import *
-
-
 def run_mmd_experiment(experiment_config):
     """Run MMD experiment by calling it as a subprocess in the correct directory"""
     
@@ -55,7 +45,9 @@ def run_mmd_experiment(experiment_config):
     launch_script_path = os.path.join(mmd_inference_dir, "launch_multi_agent_experiment.py")
     
     # Create a temporary Python script that will run in MMD's directory
-    temp_script = f"""
+    # Dedent: the literal is indented inside this function, and `python -c`
+    # rejects a leading indent on the first statement.
+    temp_script = textwrap.dedent(f"""
     import sys
     import os
     import importlib.util
@@ -80,6 +72,7 @@ def run_mmd_experiment(experiment_config):
 
     # Create experiment config
     experiment_config = MultiAgentPlanningExperimentConfig()
+    experiment_config.time_str = {experiment_config.time_str!r}
     experiment_config.num_agents_l = {experiment_config.num_agents_l}
     experiment_config.instance_name = '{experiment_config.instance_name}'
     experiment_config.stagger_start_time_dt = {experiment_config.stagger_start_time_dt}
@@ -91,8 +84,8 @@ def run_mmd_experiment(experiment_config):
 
     # Run the experiment
     launch_multi_agent_experiment.run_multi_agent_experiment(experiment_config)
-    """
-    
+    """)
+
     # Run as subprocess with real-time output
     print(f"Starting MMD subprocess...")
     process = subprocess.Popen([sys.executable, '-c', temp_script], 
@@ -168,6 +161,7 @@ def run_single_environment_experiment(env_config):
     num_trials_per_combination = env_config['num_trials_per_combination']
     render_animation = env_config['render_animation']
     stagger_start_time_dt = env_config['stagger_start_time_dt']
+    time_str = env_config['time_str']
     mmf_multi_agent_planners = env_config['mmf_multi_agent_planners']
     mmd_multi_agent_planners = env_config['mmd_multi_agent_planners']
     gpu_id = env_config.get('gpu_id', 0)
@@ -223,7 +217,6 @@ def run_single_environment_experiment(env_config):
         print(f"[GPU {gpu_id}] Interleaving trials (MMD + MMF) for {instance_name}")
 
         # Create experiment configs for aggregation
-        time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
         mmd_experiment_config = MMDExperimentConfig()
         mmd_experiment_config.time_str = time_str
         mmd_experiment_config.num_agents_l = num_agents_test
@@ -324,6 +317,7 @@ def run_single_environment_experiment(env_config):
         try:
             from mmd.common.experiments import MultiAgentPlanningExperimentConfig
             experiment_config = MultiAgentPlanningExperimentConfig()
+            experiment_config.time_str = time_str
             experiment_config.num_agents_l = num_agents_test
             experiment_config.instance_name = instance_name
             experiment_config.stagger_start_time_dt = stagger_start_time_dt
@@ -345,14 +339,15 @@ def run_single_environment_experiment(env_config):
         print(f"[GPU {gpu_id}] [MMD] {instance_name}: Skipped (no MMD planners specified)")
 
     # -----------------------
-    # MMF: FlowMatching + (GLIDE, GLIDE-MPC, PP, PaPS)
+    # MMF planners
     # -----------------------
     if mmf_multi_agent_planners:
         try:
             from mmf.scripts.inference.launch_multi_agent_experiment import run_multi_agent_experiment
-            from mmd.common.experiments import MultiAgentPlanningExperimentConfig
+            from mmf.common.experiments import MultiAgentPlanningExperimentConfig
             
             experiment_config = MultiAgentPlanningExperimentConfig()
+            experiment_config.time_str = time_str
             experiment_config.num_agents_l = num_agents_test
             experiment_config.instance_name = instance_name
             experiment_config.stagger_start_time_dt = stagger_start_time_dt
@@ -381,13 +376,17 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description='MAPF Comparison: MMF (Flow Matching) vs MMD (Diffusion)')
     parser.add_argument('--test', action='store_true', help='Run quick test with minimal settings')
-    parser.add_argument('--hours_back', type=int, default=24, help='How far back to search for aggregated CSV results')
+    parser.add_argument('--hours_back', type=int,
+                        help='Include results from the past N hours (default: current invocation)')
     parser.add_argument('--parallel', type=int, default=1, help='Number of environments to run in parallel (default: 1 = sequential)')
     parser.add_argument('--gpus', type=str, default='0', help='Comma-separated GPU IDs to use (e.g., "0,1")')
-    parser.add_argument('--mmf-planners', type=str, default=None, 
-                        help='Comma-separated MMF planners (default: GLIDE,GLIDE-MPC,PP,PaPS)')
+    parser.add_argument('--mmf-planners', type=str, default=None,
+                        help='Comma-separated MMF planners (default: GLIDE,GLIDE-Parallel,PP). '
+                             'Classical baselines: GLIDE-RRT,ORCA')
     parser.add_argument('--mmd-planners', type=str, default=None,
-                        help='Comma-separated MMD planners (default: PP,ECBS)')
+                        help='Comma-separated MMD planners (default: ECBS,PP). Use GLIDE for MMD+SCP')
+    parser.add_argument('--trials', type=int,
+                        help='Trials per combination (default: 10, or 1 with --test)')
     parser.add_argument('--agents', type=str, default=None,
                         help='Comma-separated agent counts (e.g., "5,10,20,30")')
     parser.add_argument('--envs', type=str, default=None,
@@ -397,6 +396,8 @@ if __name__ == "__main__":
     parser.add_argument('--mmf-only', action='store_true', help='Run only MMF planners (skip MMD)')
     parser.add_argument('--mmd-only', action='store_true', help='Run only MMD planners (skip MMF)')
     args = parser.parse_args()
+    if args.trials is not None and args.trials < 1:
+        parser.error('--trials must be positive')
     
     # Parse GPU IDs
     gpu_ids = [int(g.strip()) for g in args.gpus.split(',')]
@@ -407,13 +408,13 @@ if __name__ == "__main__":
     if args.test:
         # Test mode: minimal settings for quick verification
         runtime_limit = 60 * 10  # 10 minutes
-        num_trials_per_combination = 10  # Just 1 trial
+        num_trials_per_combination = 1
         render_animation = False  # Disable GIF for faster comparison runs
         # Use Random pattern for easier test (agents spread out)
         experiment_instance_names = ["EnvConveyor2DRobotPlanarDiskRandom"]
-        num_agents_test = [5, 10, 15, 20, 25]  # 10 agents for meaningful test
+        num_agents_test = [5]
         # Test with subset of planners
-        mmf_multi_agent_planners = ["GLIDE"]  # Test GLIDE variants vs PP
+        mmf_multi_agent_planners = ["GLIDE"]
         mmd_multi_agent_planners = ["ECBS"]  # Quick MMD baseline
         print("=" * 60)
         print("    TEST MODE - Quick verification")
@@ -462,6 +463,8 @@ if __name__ == "__main__":
         num_agents_test = [int(a.strip()) for a in args.agents.split(',')]
     if args.envs:
         experiment_instance_names = [e.strip() for e in args.envs.split(',')]
+    if args.trials is not None:
+        num_trials_per_combination = args.trials
     
     # Handle --mmf-only and --mmd-only flags
     if args.mmf_only:
@@ -483,11 +486,13 @@ if __name__ == "__main__":
     print(f"{'='*80}\n")
 
     # Create configs for each environment
+    time_str = datetime.now().strftime('%Y-%m-%d-%H-%M-%S-%f')
     env_configs = []
     for i, instance_name in enumerate(experiment_instance_names):
         gpu_id = gpu_ids[i % len(gpu_ids)]  # Round-robin GPU assignment
         env_configs.append({
             'instance_name': instance_name,
+            'time_str': time_str,
             'num_agents_test': num_agents_test,
             'runtime_limit': runtime_limit,
             'num_trials_per_combination': num_trials_per_combination,
@@ -502,10 +507,10 @@ if __name__ == "__main__":
     all_results = []
     
     if args.parallel > 1:
-        # Parallel execution using ThreadPoolExecutor (better for subprocess-based work)
         print(f" Running {len(env_configs)} environments in parallel (max {args.parallel} workers)...\n")
         
-        with ThreadPoolExecutor(max_workers=args.parallel) as executor:
+        with ProcessPoolExecutor(max_workers=args.parallel,
+                                 mp_context=multiprocessing.get_context("spawn")) as executor:
             futures = {executor.submit(run_single_environment_experiment, cfg): cfg['instance_name'] 
                       for cfg in env_configs}
             
@@ -550,8 +555,7 @@ if __name__ == "__main__":
     os.makedirs(combined_results_dir, exist_ok=True)
     
     # Create timestamp for this comparison
-    timestamp = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
-    comparison_file = os.path.join(combined_results_dir, f'comparison_{timestamp}.csv')
+    comparison_file = os.path.join(combined_results_dir, f'comparison_{time_str}.csv')
     
     print(f"\nResults locations:")
     print(f"  MMD results: {mmd_results_dir}")
@@ -562,7 +566,7 @@ if __name__ == "__main__":
     all_results = []
     
     # Helper function to find CSV files
-    def find_recent_csv_files(base_dir, planner_name, hours_back=24):
+    def find_recent_csv_files(base_dir, planner_name, since):
         csv_files = []
         for root, dirs, files in os.walk(base_dir):
             for file in files:
@@ -571,8 +575,7 @@ if __name__ == "__main__":
                     # Check if file was created recently (within specified hours)
                     if os.path.exists(full_path):
                         file_time = os.path.getmtime(full_path)
-                        current_time = time.time()
-                        if current_time - file_time < hours_back * 3600:  # Within specified hours
+                        if file_time >= since:  # Within specified hours
                             csv_files.append(full_path)
                             # Extract environment name from path for clarity
                             if 'instance_name___' in full_path:
@@ -582,17 +585,21 @@ if __name__ == "__main__":
                                 print(f"  Found {planner_name} results: {full_path}")
         return csv_files
     
-    # Collect MMD results
-    mmd_csv_files = find_recent_csv_files(mmd_results_dir, "MMD/MPD", hours_back=args.hours_back)
-    
-    # Collect MMF results  
-    mmf_csv_files = find_recent_csv_files(mmf_results_dir, "MMF/FlowMatching", hours_back=args.hours_back)
-    
+    if args.hours_back is None:
+        mmd_csv_files = sorted(Path(mmd_results_dir, time_str).glob(
+            'instance_name___*/aggregated_results_all_agents.csv'))
+        mmf_csv_files = sorted(Path(mmf_results_dir, time_str).glob(
+            'instance_name___*/aggregated_results_all_agents.csv'))
+    else:
+        since = time.time() - args.hours_back * 3600
+        mmd_csv_files = find_recent_csv_files(mmd_results_dir, "MMD/MPD", since)
+        mmf_csv_files = find_recent_csv_files(mmf_results_dir, "MMF/FlowMatching", since)
+
     # Combine all CSV files
     all_csv_files = []
     
     # Process MMD files and add labels
-    for csv_file in mmd_csv_files:
+    for csv_file in map(str, mmd_csv_files):
         try:
             import pandas as pd
             df = pd.read_csv(csv_file)
@@ -611,7 +618,7 @@ if __name__ == "__main__":
             print(f"  Warning: Could not read {csv_file}: {e}")
     
     # Process MMF files and add labels
-    for csv_file in mmf_csv_files:
+    for csv_file in map(str, mmf_csv_files):
         try:
             import pandas as pd
             df = pd.read_csv(csv_file)

@@ -18,24 +18,10 @@ class MMFParams:
     device = 'cuda'
     debug = False
     seed = 18
-    # ODE Integration Methods:
-    # Novel: 'kar' (Kinematically-Anchored Residual) - can be improved in the
-    # Standard: 'euler' (fast), 'rk4' (accurate), 'rkf45' (high accuracy)
-    # torchdiffeq (requires: pip install torchdiffeq): 'dopri5', 'dopri8', 'adaptive_heun', 'bosh3'
-    sampling_method = 'euler'  
-    clip_vector_field_magnitude = None  # Set to float (e.g., 10.0) for numerical stability if needed
-    
-    # KAR (Kinematically-Anchored Residual) parameters
-    # With the OT-FM prior (x̂₁ = x + (1−s)·v_θ), residuals in free space are ≈0.
-    # Only near obstacles does ‖v_r‖ spike as the OT prediction drifts.
-    kar_dt_min_factor = 1.0       # Fine steps near obstacles (1× base dt)
-    kar_dt_max_factor = 6.0       # Large free-space steps (6× base dt)
-    kar_residual_threshold = 0.15 # Residual above this → use fine steps
-    kar_skip_threshold = 0.02     # Skip NN entirely below this (OT prediction fresh)
-    
-    # torchdiffeq-specific parameters (only used with dopri5/dopri8/adaptive_heun/bosh3)
-    torchdiffeq_rtol = 1e-5  # Relative tolerance for adaptive solvers
-    torchdiffeq_atol = 1e-7  # Absolute tolerance for adaptive solvers
+    # ODE integration methods evaluated in the paper: euler, rk4 and rkf45.
+    sampling_method = 'euler'
+    clip_vector_field_magnitude = None
+
     results_dir = 'results/'
     trained_models_dir = 'mmf_trained_models/'
     

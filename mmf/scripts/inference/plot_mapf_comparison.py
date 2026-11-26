@@ -74,6 +74,12 @@ METHOD_STYLES = {
     "MMF:PP+FlowMatching":             dict(color="#e87d2b", marker="^",  markersize=7, linewidth=1.8, linestyle="-",  label="PP + FM"),
     "MMD:ECBS+MPD":                    dict(color="#c62b2b", marker="s",  markersize=7, linewidth=1.8, linestyle="--", label="ECBS + MMD"),
     "MMD:PP+MPD":                      dict(color="#2e9e44", marker="D",  markersize=6, linewidth=1.8, linestyle="--", label="PP + MMD"),
+    # Revision baselines. The "+FlowMatching" suffix is an artefact of the MMF
+    # backend naming: ORCA ignores the generative model entirely, and the
+    # Straight/RRT variants replace the learned rails with a non-learned prior.
+    "MMD:GLIDE+MPD":                   dict(color="#7b3fa0", marker="v",  markersize=7, linewidth=1.8, linestyle="--", label="MMD + SCP"),
+    "MMF:GLIDE-RRT+FlowMatching":      dict(color="#1b8a8a", marker="P",  markersize=7, linewidth=1.8, linestyle=":",  label="RRT + SCP"),
+    "MMF:ORCA+FlowMatching":           dict(color="#555555", marker="*",  markersize=9, linewidth=1.8, linestyle="-.", label="ORCA"),
 }
 METHOD_ORDER = [
     "MMF:GLIDE+FlowMatching",
@@ -81,6 +87,9 @@ METHOD_ORDER = [
     "MMF:PP+FlowMatching",
     "MMD:ECBS+MPD",
     "MMD:PP+MPD",
+    "MMD:GLIDE+MPD",
+    "MMF:GLIDE-RRT+FlowMatching",
+    "MMF:ORCA+FlowMatching",
 ]
 DEFAULT_STYLE = dict(marker="D", linewidth=1.5)
 

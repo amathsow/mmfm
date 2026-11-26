@@ -3,15 +3,16 @@
 echo "🚀 Setting up MMF environment..."
 
 # Navigate to project root
-cd /home/amath/Documents/mmfm
+cd "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
 
 # Activate conda environment
 echo "📦 Activating conda environment..."
-conda activate mmd
+source "$(conda info --base)/etc/profile.d/conda.sh" || exit 1
+conda activate mmd || exit 1
 
 # Set PYTHONPATH
 echo "🔧 Setting PYTHONPATH..."
-export PYTHONPATH="${PYTHONPATH}:/home/amath/Documents/mmfm"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 # Verify setup
 echo "✅ Verifying setup..."
@@ -27,4 +28,4 @@ python -c "import mmd; print('✅ mmd imported successfully')" || echo "❌ mmd 
 python -c "from experiment_launcher import single_experiment_yaml; print('✅ experiment_launcher imported successfully')" || echo "❌ experiment_launcher import failed"
 
 echo "🎉 Setup complete! You can now run:"
-echo "   python mmf/scripts/inference/inference_multi_agent.py" 
+echo "   python mmf/scripts/inference/inference_multi_agent.py"

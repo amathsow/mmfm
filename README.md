@@ -7,7 +7,7 @@ This repository provides the official codebase for GLIDE, a flow-matching-based 
 ### 1.1 Clone this repository
 
 ```bash
-git clone git@github.com:amathsow/mmfm.git
+git clone https://github.com/amathsow/mmfm.git
 cd mmfm
 ```
 
@@ -18,10 +18,11 @@ conda env create -f environment.yml
 conda activate mmd
 ```
 
-Install PyTorch for your CUDA/CPU setup (example):
+Install PyTorch for your hardware. The release smoke tests used PyTorch
+2.4.1 and ran on the CPU.
 
 ```bash
-conda install pytorch==2.0.0 torchvision==0.15.0 torchaudio==2.0.0 pytorch-cuda=11.8 -c pytorch -c nvidia
+python -m pip install torch==2.4.1
 ```
 
 ### 1.3 Install local MMF dependencies
@@ -31,15 +32,15 @@ pip install -e mmf/deps/torch_robotics
 pip install -e mmf/deps/motion_planning_baselines
 ```
 
-### 1.4 Install MMD as external dependency (not tracked in this repo)
+### 1.4 Install MMD
 
-MMF currently imports modules from `mmd` (e.g., experiment config and `TemporalUnet`).
-
-Recommended layout:
+GLIDE uses MMD's Temporal U-Net. Clone MMD as a sibling of the `mmf`
+package, then apply the benchmark patch to the pinned revision.
 
 ```bash
-cd /path/to/mmfm
 git clone https://github.com/yoraish/mmd.git mmd
+git -C mmd checkout 5c2597eb3e2def9f0a87d7972811d340343c0738
+git -C mmd apply ../patches/mmd-glide.patch
 ```
 
 Install MMD and launcher:
@@ -52,7 +53,7 @@ pip install -e mmd/deps/experiment_launcher
 ### 1.5 Set `PYTHONPATH`
 
 ```bash
-export PYTHONPATH="${PYTHONPATH}:$(pwd)"
+export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
 Optional import check:
@@ -60,6 +61,10 @@ Optional import check:
 ```bash
 python -c "import mmf; import mmd; import torch_robotics; import experiment_launcher; print('OK')"
 ```
+
+The MMD patch adds the revised benchmark configurations and allows the GLIDE
+coordinator to use diffusion rails. The ORCA baseline also requires the
+Python-RVO2 bindings, which provide `import rvo2`.
 
 ## 2) Dataset Preparation
 
@@ -126,6 +131,21 @@ python mmf/scripts/train_flow_matching/train.py \
 
 ## 4) Evaluation
 
+Run the commands below from the repository root. GLIDE inference loads the
+trajectory dataset listed in each model's `args.yaml` and its weights from
+`mmf_trained_models/<MODEL_ID>/checkpoints/`. Each released checkpoint is named
+`ema_model_current_state_dict.pth`. For diffusion baselines, place the MMD
+models under `mmd/data_trained_models/` following the MMD layout. The repository
+ships with the five flow-matching EMA checkpoints used for inference. Place
+the trajectory datasets in the paths in Section 2.
+
+A small GLIDE run on the Empty map uses one two-robot trial.
+
+```bash
+python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
+  --test --mmf-only --envs EnvEmpty2DRobotPlanarDiskCircle --agents 2
+```
+
 ### 4.1 GLIDE vs GLIDE-Parallel
 
 ```bash
@@ -145,13 +165,46 @@ python mmf/scripts/inference/launch_fm_ode_experiment.py --test --no-ddpm
 Outputs:
 - `fm_ode_results/`
 
-### 4.3 MAPF comparison (MMF + MMD baselines)
+### 4.3 MAPF comparison
+
+Run the learned planners and the diffusion cross-ablation with shared
+start–goal instances. Use `--placement circle` for symmetric swaps.
 
 ```bash
-python mmf/scripts/inference/launch_mapf_comparison_experiment.py --test
+python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
+  --placement random --trials 20 \
+  --mmf-planners GLIDE,GLIDE-Parallel,PP --mmd-planners ECBS,PP,GLIDE
 ```
 
-This requires MMD installed and accessible (Section 1.4).
+Select the classical baselines by their planner names.
+
+```bash
+python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
+  --mmf-only --placement random --mmf-planners GLIDE-RRT,ORCA
+```
+
+RRT+SCP keeps its classical rails when an agent stalls.
+
+Trial outputs are saved under `results/` and `mmd/scripts/inference/results/`.
+The launcher writes the combined CSV under `comparison_results/`.
+
+```bash
+python mmf/scripts/inference/plot_mapf_comparison.py --csv comparison_results/<file>.csv
+```
+
+### 4.4 Composed maps
+
+These examples run one seed with five robots on a 3-by-3 map. Both scripts
+also accept `2x2` and multiple agent counts. Set `START_SEED` to choose the
+first seed.
+
+```bash
+python experiments_multitile/sweep_tiles.py 3x3 1 5
+GLIDE_VARIANT=GLIDE-Parallel python experiments_multitile/sweep_tiles.py 3x3 1 5
+python experiments_multitile/sweep_mmd_tiles.py 3x3 ECBS 1 5
+```
+
+The sweeps write per-trial CSVs under `comparison_results/revision/`.
 
 ## 5) Credits and References
 

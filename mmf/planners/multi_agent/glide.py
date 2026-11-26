@@ -144,6 +144,9 @@ class GLIDEPlanner:
         # Lookahead: ~8% of horizon (5 steps for 64 step horizon)
         self.lookahead_steps = max(3, params.horizon // 12)
         
+        self.rail_source = kwargs.get("rail_source", "fm")
+        self.rrt_max_time = float(kwargs.get("rrt_max_time", 10.0))
+
         # Joint SCP coordinator settings (internal, derived).
         self.scp_iters = int(kwargs.get("scp_iters", 4))          # SCP linearization rounds
         self.scp_inertia = 0.10     # blend weight toward previous position
@@ -198,12 +201,16 @@ class GLIDEPlanner:
         goals = torch.stack([g.clone() for g in self.goal_state_pos_l]).to(**self.tensor_args)
         last_goal_dist = torch.norm(positions - goals, dim=1)
         
-        # Compute FM rails (prior trajectories) - once per agent
-        print(f"{CYAN}Computing FM prior trajectories...{RESET}")
+        # Compute the rails the coordinator will track - once per agent
         t_fm_start = time.time()
-        self._compute_fm_rails(**kwargs)
+        if self.rail_source == "rrt":
+            print(f"{CYAN}Computing RRT-Connect rails...{RESET}")
+            self._compute_rrt_rails()
+        else:
+            print(f"{CYAN}Computing FM prior trajectories...{RESET}")
+            self._compute_fm_rails(**kwargs)
         self.fm_query_time = time.time() - t_fm_start
-        print(f"  FM rails computed in {self.fm_query_time:.2f}s")
+        print(f"  Rails computed in {self.fm_query_time:.2f}s")
         
         # === PAPER FIGURE: Stage 1 - Rails ===
         if self.generate_paper_figures:
@@ -237,7 +244,14 @@ class GLIDEPlanner:
         RAIL_REFRESH_JITTER_COUNT = 3  # jitters before last-resort rail replan
         freeze_counters = torch.zeros(self.num_agents, dtype=torch.long, device=self.tensor_args["device"])
         jitter_counts = torch.zeros(self.num_agents, dtype=torch.long, device=self.tensor_args["device"])
-        rail_refresh_done = [False] * self.num_agents  # limit to 1 replan per agent
+        rail_refresh_count = [0] * self.num_agents
+        # On a composed map an agent can stall more than once -- a rail spanning
+        # several tiles gives it more places to get boxed in -- and a single
+        # replan is often not enough to free it. Allow a few, spaced apart by
+        # further failed jitters. Single-tile runs keep the original budget of
+        # one so their behaviour is unchanged.
+        max_rail_refreshes = (
+            6 if getattr(self.low_level_planner_l[0], 'num_tiles', 1) > 1 else 1)
         
         # Base horizon from FM + extra recovery budget in dense settings.
         # Dense scenes (many agents) often need a bit more coordination time.
@@ -336,7 +350,7 @@ class GLIDEPlanner:
             freeze_counters[~moved & ~at_goal_mask] += 1
 
             if freeze_counters.max().item() >= JITTER_THRESHOLD:
-                _task = self.low_level_planner_l[0].task
+                _task = self.reference_task
                 for i in range(self.num_agents):
                     if freeze_counters[i].item() < JITTER_THRESHOLD or at_goal_mask[i]:
                         continue
@@ -373,11 +387,13 @@ class GLIDEPlanner:
                         jitter_counts[i] += 1
                         print(f"{YELLOW}  Jitter #{jitter_counts[i].item()} to frozen agent {i} at t={t} (progress={best_progress:.3f}){RESET}")
 
-                    # After RAIL_REFRESH_JITTER_COUNT failed jitters, try ONE rail
-                    # refresh as a last resort to find a new collision-free approach path.
-                    if (jitter_counts[i].item() >= RAIL_REFRESH_JITTER_COUNT
-                            and not rail_refresh_done[i]):
-                        rail_refresh_done[i] = True
+                    # After every RAIL_REFRESH_JITTER_COUNT failed jitters, try a
+                    # rail refresh to find a new collision-free approach path.
+                    due = RAIL_REFRESH_JITTER_COUNT * (rail_refresh_count[i] + 1)
+                    if (self.rail_source == "fm"
+                            and jitter_counts[i].item() >= due
+                            and rail_refresh_count[i] < max_rail_refreshes):
+                        rail_refresh_count[i] += 1
                         if self._refresh_single_agent_rail(i, new_positions[i], goals[i], **kwargs):
                             progress_idx[i] = 0
                             freeze_counters[i] = 0
@@ -435,6 +451,103 @@ class GLIDEPlanner:
             status = TrialSuccessStatus.FAIL_RUNTIME_LIMIT  # Using this as "incomplete"
 
         return paths_l, 0, status, num_collisions
+
+    def _rails_from_positions(self, rails_pos_l):
+        """Stack per-agent [H, 2] position rails and derive velocities by finite difference."""
+        rails_vel_l = []
+        for pos in rails_pos_l:
+            vel = torch.zeros_like(pos)
+            vel[:-1] = (pos[1:] - pos[:-1]) / self.dt
+            vel[-1] = vel[-2]
+            rails_vel_l.append(vel)
+        self._rails_pos_nh2 = torch.stack(rails_pos_l, dim=0)  # [N, H, 2]
+        self._rails_vel_nh2 = torch.stack(rails_vel_l, dim=0)  # [N, H, 2]
+
+    def _compute_rrt_rails(self):
+        """
+        Classical planner rails: RRT-Connect followed by GPMP2 optimisation.
+
+        This mirrors the pipeline that produced the flow-matching training set
+        (HybridPlanner(RRTConnect, GPMP2) in mmd/scripts/generate_data), so the
+        comparison isolates the learned prior rather than penalising the
+        classical planner for unsmoothed output. Agents for which the hybrid
+        planner fails fall back to a straight-line rail.
+        """
+        from mp_baselines.planners.rrt_connect import RRTConnect
+        from mp_baselines.planners.gpmp2 import GPMP2
+        from mp_baselines.planners.hybrid_planner import HybridPlanner
+        from mp_baselines.planners.multi_sample_based_planner import MultiSampleBasedPlanner
+
+        env = self.reference_task.env
+        robot = self.reference_robot
+
+        rrt_params = env.get_rrt_connect_params(robot=robot)
+        rrt_params['max_time'] = self.rrt_max_time
+
+        gpmp_params = env.get_gpmp2_params(robot=robot)
+        gpmp_params['n_support_points'] = self.horizon
+        gpmp_params['dt'] = self.dt
+
+        t_lin = torch.linspace(0, 1, self.horizon, **self.tensor_args)
+        rails_pos_l = []
+        for i in range(self.num_agents):
+            s = self.start_state_pos_l[i].to(**self.tensor_args)
+            g = self.goal_state_pos_l[i].to(**self.tensor_args)
+            path = None
+            try:
+                rrt = RRTConnect(
+                    **rrt_params,
+                    task=self.reference_task,
+                    start_state_pos=s,
+                    goal_state_pos=g,
+                    tensor_args=self.tensor_args,
+                )
+                # HybridPlanner expects the sample-based stage to return a list
+                # of trajectories, which is what MultiSampleBasedPlanner provides.
+                sample_based = MultiSampleBasedPlanner(
+                    rrt,
+                    n_trajectories=1,
+                    max_processes=-1,
+                    optimize_sequentially=True,
+                )
+                gpmp = GPMP2(
+                    **gpmp_params,
+                    robot=robot,
+                    n_dof=robot.q_dim,
+                    num_particles_per_goal=1,
+                    start_state=s,
+                    multi_goal_states=g.unsqueeze(0),
+                    collision_fields=self.reference_task.get_collision_fields(),
+                    tensor_args=self.tensor_args,
+                )
+                hybrid = HybridPlanner([sample_based], gpmp, tensor_args=self.tensor_args)
+                trajs = hybrid.optimize(return_iterations=False)
+                if trajs is not None and len(trajs) > 0:
+                    traj = trajs[0] if trajs.ndim == 3 else trajs
+                    path = traj[..., :2].to(**self.tensor_args)
+            except Exception as e:
+                print(f"    Agent {i}: RRT+GPMP2 failed ({e})")
+
+            if path is None or len(path) < 2:
+                print(f"    Agent {i}: no classical path, using straight-line rail")
+                rails_pos_l.append(s.unsqueeze(0) + t_lin.unsqueeze(1) * (g - s))
+                continue
+
+            if len(path) == self.horizon:
+                rails_pos_l.append(path)
+                continue
+
+            # Resample to exactly `horizon` points, evenly spaced along arc
+            # length so the rail is traversed at roughly constant speed.
+            seg = torch.norm(path[1:] - path[:-1], dim=1)
+            cum = torch.cat([torch.zeros(1, **self.tensor_args), torch.cumsum(seg, 0)])
+            targets = t_lin * cum[-1].clamp(min=1e-8)
+            idx = torch.clamp(torch.searchsorted(cum, targets), 1, len(cum) - 1)
+            lo, hi = idx - 1, idx
+            w = ((targets - cum[lo]) / (cum[hi] - cum[lo]).clamp(min=1e-8)).unsqueeze(1)
+            rails_pos_l.append(path[lo] + w * (path[hi] - path[lo]))
+
+        self._rails_from_positions(rails_pos_l)
 
     def _compute_fm_rails(self, **kwargs):
         """
@@ -614,7 +727,7 @@ class GLIDEPlanner:
         projected[at_goal_mask] = goals[at_goal_mask]
 
         # Obstacle access
-        task = self.low_level_planner_l[0].task
+        task = self.reference_task
         env = task.env
         has_obstacles = (
             hasattr(env, 'obj_fixed_list')
@@ -698,25 +811,26 @@ class GLIDEPlanner:
         N = self.num_agents
         safe = candidate_positions.clone()
         goals = torch.stack(self.goal_state_pos_l).to(**self.tensor_args)
-        task = self.low_level_planner_l[0].task
+        task = self.reference_task
         margin = self.robot_radius
         threshold = 2.0 * self.robot_radius
 
         # --- Phase 1: Per-agent obstacle backtrack ---
-        for i in range(N):
-            if at_goal_mask[i]:
-                safe[i] = goals[i]
-                continue
-            if task.compute_collision(safe[i].unsqueeze(0), margin=margin)[0]:
-                alpha = 0.5
-                for _ in range(6):
-                    cand = old_positions[i] + alpha * (candidate_positions[i] - old_positions[i])
-                    if not task.compute_collision(cand.unsqueeze(0), margin=margin)[0]:
-                        safe[i] = cand
-                        break
-                    alpha *= 0.5
-                else:
-                    safe[i] = old_positions[i]
+        # Screen every agent in one query; only those actually in collision need
+        # the per-agent binary search below, and usually almost none do.
+        safe[at_goal_mask] = goals[at_goal_mask]
+        screen = task.compute_collision(safe, margin=margin).reshape(-1).bool()
+        screen = screen & (~at_goal_mask)
+        for i in torch.nonzero(screen).reshape(-1).tolist():
+            alpha = 0.5
+            for _ in range(6):
+                cand = old_positions[i] + alpha * (candidate_positions[i] - old_positions[i])
+                if not task.compute_collision(cand.unsqueeze(0), margin=margin)[0]:
+                    safe[i] = cand
+                    break
+                alpha *= 0.5
+            else:
+                safe[i] = old_positions[i]
 
         # --- Phase 2: Iterative mass-weighted push (30 rounds, interleaved obstacle check) ---
         # Ablation toggle: in minimal-certifier mode this iterative push is disabled,
@@ -732,25 +846,27 @@ class GLIDEPlanner:
             colliding = (dist < threshold) & (dist > 1e-6)
             if not colliding.any():
                 break
-            for i in range(N):
-                for j in range(i + 1, N):
-                    if not colliding[i, j]:
-                        continue
-                    d = safe[i] - safe[j]
-                    d_norm = dist[i, j].clamp_min(1e-6)
-                    direction = d / d_norm
-                    push_needed = threshold * 1.02 - d_norm
-                    w_i = inv_mass[i]
-                    w_j = inv_mass[j]
-                    total = w_i + w_j + 1e-6
-                    safe[i] = safe[i] + (w_i / total) * push_needed * direction
-                    safe[j] = safe[j] - (w_j / total) * push_needed * direction
-            # Obstacle re-check interleaved every round (not just once at the end).
-            for i in range(N):
-                if at_goal_mask[i]:
-                    continue
-                if task.compute_collision(safe[i].unsqueeze(0), margin=margin)[0]:
-                    safe[i] = old_positions[i]
+            # Walk only the pairs that actually overlap. The mask is taken
+            # before the sweep and is not refreshed inside it, so visiting its
+            # true entries in row-major order applies exactly the updates the
+            # full i<j scan did -- but costs one step per overlap instead of
+            # one per pair, which is what makes large teams tractable.
+            for i, j in torch.triu(colliding, diagonal=1).nonzero().tolist():
+                d = safe[i] - safe[j]
+                d_norm = dist[i, j].clamp_min(1e-6)
+                direction = d / d_norm
+                push_needed = threshold * 1.02 - d_norm
+                w_i = inv_mass[i]
+                w_j = inv_mass[j]
+                total = w_i + w_j + 1e-6
+                safe[i] = safe[i] + (w_i / total) * push_needed * direction
+                safe[j] = safe[j] - (w_j / total) * push_needed * direction
+            # Obstacle re-check interleaved every round (not just once at the
+            # end), batched over agents rather than one query each.
+            blocked = task.compute_collision(safe, margin=margin).reshape(-1).bool()
+            revert = blocked & (~at_goal_mask)
+            if bool(revert.any()):
+                safe[revert] = old_positions[revert]
 
         # --- Final fallback: priority-based single-agent freeze ---
         # Heavier agent (closer to goal) keeps its candidate position; lighter yields.
@@ -912,7 +1028,7 @@ class GLIDEPlanner:
         proximity = torch.zeros(N, **self.tensor_args)
         
         try:
-            task = self.low_level_planner_l[0].task
+            task = self.reference_task
             env = task.env
             
             has_obstacles = (hasattr(env, 'obj_fixed_list') and 
@@ -977,7 +1093,7 @@ class GLIDEPlanner:
         was_rejected = torch.zeros(N, dtype=torch.bool, device=new_positions.device)
 
         try:
-            task = self.low_level_planner_l[0].task
+            task = self.reference_task
             env = task.env
             robot = self.reference_robot
 

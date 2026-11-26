@@ -81,7 +81,7 @@ class GLIDEParallelPlanner(GLIDEPlanner):
         w_j = inv_mass[j_idx]   # [M]
 
         # Obstacle access
-        task = self.low_level_planner_l[0].task
+        task = self.reference_task
         env = task.env
         has_obstacles = (
             hasattr(env, 'obj_fixed_list') and env.obj_fixed_list is not None
@@ -155,7 +155,7 @@ class GLIDEParallelPlanner(GLIDEPlanner):
         dev = old_positions.device
         safe = candidate_positions.clone()
         goals = torch.stack(self.goal_state_pos_l).to(**self.tensor_args)
-        task = self.low_level_planner_l[0].task
+        task = self.reference_task
         margin = self.robot_radius
         threshold = 2.0 * self.robot_radius
 
@@ -249,7 +249,7 @@ class GLIDEParallelPlanner(GLIDEPlanner):
         proximity = torch.zeros(N, **self.tensor_args)
 
         try:
-            env = self.low_level_planner_l[0].task.env
+            env = self.reference_task.env
             has_obstacles = (
                 hasattr(env, 'obj_fixed_list') and env.obj_fixed_list is not None
                 and len(env.obj_fixed_list) > 0 and hasattr(env, 'compute_sdf')

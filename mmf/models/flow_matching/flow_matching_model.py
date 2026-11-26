@@ -27,19 +27,6 @@ try:
 except ImportError:
     GUIDES_AVAILABLE = False
 
-try:
-    from mmf.config.mmf_params import MMFParams as _MMFParams
-    _KAR_PARAMS = _MMFParams
-except ImportError:
-    _KAR_PARAMS = None
-
-try:
-    from torchdiffeq import odeint
-    TORCHDIFFEQ_AVAILABLE = True
-except ImportError:
-    TORCHDIFFEQ_AVAILABLE = False
-
-
 def make_timesteps(batch_size, i, device):
     """
     Create timestep tensor for batch processing during training/inference.
@@ -129,7 +116,7 @@ class FlowMatchingModel(nn.Module, ABC):
     Used in:
     - Training: Learns to predict vector fields from trajectory data
     - Inference: Generates new trajectories by integrating the learned vector field
-    - Multi-robot planning: Provides single-robot trajectories for CBS coordination
+    - Multi-robot planning: Provides single-robot trajectories for multi-robot coordination
     
     Key concepts:
     - Vector field: Direction and magnitude of change at each point in trajectory space
@@ -170,44 +157,11 @@ class FlowMatchingModel(nn.Module, ABC):
         # Training regularization
         self.lambda_smooth_train = lambda_smooth_train  # Smoothness loss weight during training
         
+        self.available_sampling_methods = ['euler', 'rk4', 'rkf45']
+
         # Numerical stability parameter (inference only)
         self.clip_magnitude = None  # Set via params.clip_vector_field_magnitude if needed
         
-        # Available ODE integration methods
-        # Novel: 'kar' (Kinematically-Anchored Residual) - exploits physics prior for speed
-        base_methods = ['euler', 'kar', 'rk4', 'rkf45']
-        torchdiffeq_methods = ['dopri5', 'dopri8', 'adaptive_heun', 'bosh3'] if TORCHDIFFEQ_AVAILABLE else []
-        self.available_sampling_methods = base_methods + torchdiffeq_methods
-        
-        # KAR parameters — read from MMFParams so the config is the single source of truth
-        if _KAR_PARAMS is not None:
-            self.kar_dt_min_factor = getattr(_KAR_PARAMS, 'kar_dt_min_factor', 1.0)
-            self.kar_dt_max_factor = getattr(_KAR_PARAMS, 'kar_dt_max_factor', 6.0)
-            self.kar_residual_threshold = getattr(_KAR_PARAMS, 'kar_residual_threshold', 0.15)
-            self.kar_skip_threshold = getattr(_KAR_PARAMS, 'kar_skip_threshold', 0.02)
-        else:
-            self.kar_dt_min_factor = 1.0
-            self.kar_dt_max_factor = 6.0
-            self.kar_residual_threshold = 0.15
-            self.kar_skip_threshold = 0.02
-
-    @classmethod
-    def get_available_sampling_methods(cls):
-        """
-        Get list of available ODE integration methods for inference.
-        
-        Used in: Inference scripts to choose integration method
-        
-        Returns:
-            List of method names
-            Novel: 'kar' - Kinematically-Anchored Residual (FAST, exploits physics prior)
-            Standard: ['euler', 'rk4', 'rkf45']
-            torchdiffeq (if installed): ['dopri5', 'dopri8', 'adaptive_heun', 'bosh3']
-        """
-        base_methods = ['euler', 'kar', 'rk4', 'rkf45']
-        torchdiffeq_methods = ['dopri5', 'dopri8', 'adaptive_heun', 'bosh3'] if TORCHDIFFEQ_AVAILABLE else []
-        return base_methods + torchdiffeq_methods
-
     def set_guide_manager(self, guide_manager):
         """
         Set the physics-based guidance system.
@@ -315,7 +269,6 @@ class FlowMatchingModel(nn.Module, ABC):
             horizon: Length of trajectories (number of waypoints)
             sampling_method: ODE integration method
                 Custom: 'euler', 'rk4' (recommended), 'rkf45'
-                torchdiffeq: 'dopri5', 'dopri8', 'adaptive_heun', 'bosh3'
         
         Returns:
             Generated trajectories [n_samples, horizon, state_dim]
@@ -332,15 +285,10 @@ class FlowMatchingModel(nn.Module, ABC):
         # Choose ODE integration method
         if sampling_method == 'euler':
             return self._sample_with_euler(x, context, hard_conds)
-        elif sampling_method == 'kar':
-            return self._sample_with_kar(x, context, hard_conds)
         elif sampling_method == 'rk4':
             return self._sample_with_rk4(x, context, hard_conds)
         elif sampling_method == 'rkf45':
             return self._sample_with_rkf45(x, context, hard_conds)
-        elif sampling_method in ['dopri5', 'dopri8', 'adaptive_heun', 'bosh3']:
-            # Use torchdiffeq for these methods
-            return self._sample_with_torchdiffeq(x, context, hard_conds, method=sampling_method)
         else:
             available = ', '.join(self.available_sampling_methods)
             raise ValueError(f"Unknown sampling method: {sampling_method}. Available: {available}")
@@ -379,115 +327,6 @@ class FlowMatchingModel(nn.Module, ABC):
             
             # Re-apply hard conditioning AFTER guidance (preserve start/goal)
             x = self._apply_hard_conditioning(x, hard_conds)
-        
-        return x
-
-    @torch.no_grad()
-    def _sample_with_kar(self, x, context=None, hard_conds=None):
-        """
-        Kinematically-Anchored Residual (KAR) Sampling.
-
-        Exploits the Optimal Transport Flow Matching (OT-FM) property:
-
-            x̂₁(s, τ) = τ + (1−s)·v_θ(s, τ)      [predicted target trajectory]
-            v_kin(s, τ) = (x̂₁ − τ) / max(1−s, ε)  [OT-FM kinematic prior]
-
-        By construction, v_kin = v_θ at each NN call site. On subsequent steps
-        v_kin uses the cached x̂₁ (free) and only calls the NN if the OT
-        prediction has gone stale — which happens near obstacles:
-
-            Free space:  v_θ(s+Δs, ·) ≈ v_kin  →  ‖v_r‖ ≈ 0  →  skip NN, Δs_max
-            Obstacle:    OT target shifts      →  ‖v_r‖ large  →  call NN, Δs_min
-
-        Adaptive step (linear interpolation):
-            α = clip(‖v_r‖ / ε_r, 0, 1)
-            Δs = Δs_max + α·(Δs_min − Δs_max)
-
-        Typical result: 2 NN calls in pure free space (vs N for Euler),
-        ~N/5 calls in obstacle-rich environments — with equal or better path quality
-        because small steps are still used precisely where curvature is high.
-
-        Args:
-            x: Initial trajectory (noise) [batch, horizon, state_dim]
-            context: Environment/task context
-            hard_conds: Fixed waypoints {timestep: state}
-
-        Returns:
-            Final trajectory [batch, horizon, state_dim]
-        """
-        # KAR parameters
-        dt_base = 1.0 / self.n_flow_steps
-        dt_min = dt_base * self.kar_dt_min_factor
-        dt_max = dt_base * self.kar_dt_max_factor
-        residual_threshold = self.kar_residual_threshold
-        skip_threshold = self.kar_skip_threshold
-
-        # OT-FM target trajectory estimate, updated at every NN call:
-        #   x̂₁ = x_s + (1−s)·v_θ(s, x_s)
-        # This is the full predicted trajectory (all waypoints), not just the goal.
-        # In free space it is stable; near obstacles it shifts → triggers NN re-query.
-        x1_pred = None
-
-        t = 0.0
-        nn_calls = 0
-        steps = 0
-        v_residual_prev = None
-
-        while t < 1.0 - 1e-6:
-            t_batch = torch.full((x.shape[0],), t, device=x.device)
-            remaining = max(1.0 - t, 0.01)
-
-            # 1. OT-FM kinematic prior: v_kin = (x̂₁ − x) / (1−s)
-            #    Falls back to zero before first NN call (step 1 always calls NN).
-            if x1_pred is not None:
-                u_kin = (x1_pred - x) / remaining
-            else:
-                u_kin = torch.zeros_like(x)
-
-            # 2. Skip NN in free space: prev ‖v_r‖ < ε_skip means OT target is fresh
-            skip_nn = False
-            if v_residual_prev is not None:
-                prev_residual_mag = torch.norm(v_residual_prev, dim=-1).mean().item()
-                if prev_residual_mag < skip_threshold:
-                    skip_nn = True
-
-            if skip_nn:
-                # FREE SPACE: coast on the OT prior, large step
-                v_total = u_kin
-                dt = min(dt_max, 1.0 - t)
-            else:
-                # NEAR OBSTACLE or first step: query NN, refresh OT target
-                v_total = self.predict_vector_field(x, t_batch, context=context)
-                nn_calls += 1
-
-                # Residual = how much OT prediction has drifted (before refreshing x̂₁)
-                v_residual = v_total - u_kin
-                v_residual_prev = v_residual
-                residual_mag = torch.norm(v_residual, dim=-1).mean().item()
-
-                # Refresh OT target: x̂₁ = x + (1−s)·v_θ  [OT-FM property]
-                x1_pred = x + remaining * v_total
-                x1_pred = self._apply_hard_conditioning(x1_pred, hard_conds)
-
-                # Linear step-size: α=0 (free) → dt_max,  α=1 (obstacle) → dt_min
-                alpha = min(residual_mag / (residual_threshold + 1e-8), 1.0)
-                dt_adaptive = dt_max + alpha * (dt_min - dt_max)
-                dt = min(dt_adaptive, 1.0 - t)
-            
-            # 4. Integration step
-            x = x + dt * v_total
-            t += dt
-            steps += 1
-            
-            # 5. Apply guidance (after start_guide_fraction)
-            if self.use_guidance and self.guide_manager is not None and t >= self.start_guide_fraction:
-                x = self._apply_iterative_guidance(x, t, hard_conds)
-            
-            # 6. Re-apply hard conditioning
-            x = self._apply_hard_conditioning(x, hard_conds)
-        
-        # Debug: print efficiency stats
-        # print(f"KAR: {steps} steps, {nn_calls} NN calls ({100*nn_calls/max(steps,1):.0f}% utilization)")
         
         return x
 
@@ -576,101 +415,6 @@ class FlowMatchingModel(nn.Module, ABC):
 
         return x
 
-
-    @torch.no_grad()
-    def _sample_with_torchdiffeq(self, x, context=None, hard_conds=None, method='dopri5'):
-        """
-        Use torchdiffeq for adaptive ODE integration with state-of-the-art solvers.
-        
-        Supports:
-        - dopri5: Dormand-Prince 5th order (default, recommended for most cases)
-        - dopri8: Dormand-Prince 8th order (very high accuracy)
-        - adaptive_heun: 2nd order adaptive Heun's method
-        - bosh3: Bogacki-Shampine 3rd order
-        
-        Args:
-            x: Initial state [batch, horizon, state_dim]
-            context: Environment/task information
-            hard_conds: Fixed waypoints
-            method: torchdiffeq solver name
-        
-        Returns:
-            Integrated trajectory [batch, horizon, state_dim]
-        """
-        if not TORCHDIFFEQ_AVAILABLE:
-            raise ImportError("torchdiffeq is not installed. Install with: pip install torchdiffeq")
-        
-        # Store context and hard_conds for the ODE function
-        self._temp_context = context
-        self._temp_hard_conds = hard_conds
-        
-        # Define ODE function: dx/dt = f(t, x)
-        def ode_func(t, x_flat):
-            """
-            ODE right-hand side for torchdiffeq.
-            
-            Args:
-                t: Current time (scalar tensor)
-                x_flat: Flattened state [batch * horizon * state_dim]
-            
-            Returns:
-                dx/dt with same shape as x_flat
-            """
-            # Reshape to [batch, horizon, state_dim]
-            batch_size, horizon, state_dim = self._temp_x_shape
-            x = x_flat.reshape(batch_size, horizon, state_dim)
-            
-            # Create time batch
-            t_batch = torch.full((batch_size,), t.item(), device=x.device)
-            
-            # Predict vector field and flatten for torchdiffeq
-            dx_dt = self.predict_vector_field(x, t_batch, context=self._temp_context)
-            return dx_dt.reshape(-1)
-        
-        # Store shape for reshaping inside ODE function
-        self._temp_x_shape = x.shape
-        
-        # Get tolerance parameters from config (if available)
-        try:
-            from mmf.config import mmf_params as params
-            rtol = params.torchdiffeq_rtol
-            atol = params.torchdiffeq_atol
-        except:
-            rtol = 1e-5
-            atol = 1e-7
-        
-        # To apply guidance during integration (matching Euler/RK4/RKF45 behavior),
-        # we split the integration into n_flow_steps segments and apply guidance between them
-        dt = 1.0 / self.n_flow_steps
-        
-        for i in range(self.n_flow_steps):
-            t_current = i / self.n_flow_steps
-            t_next = (i + 1) / self.n_flow_steps
-            
-            # Flatten x for torchdiffeq
-            x_flat = x.reshape(-1)
-            
-            # Integrate from t_current to t_next
-            t_span = torch.tensor([t_current, t_next], device=x.device)
-            solution = odeint(ode_func, x_flat, t_span, method=method, rtol=rtol, atol=atol)
-            x_flat = solution[-1]  # State at t_next
-            
-            # Reshape back to [batch, horizon, state_dim]
-            x = x_flat.reshape(self._temp_x_shape)
-            
-            # Apply iterative guidance (matching other integrators' behavior)
-            if self.use_guidance and self.guide_manager is not None and t_next >= self.start_guide_fraction:
-                x = self._apply_iterative_guidance(x, t_next, hard_conds)
-            
-            # Apply hard conditioning after each step
-            x = self._apply_hard_conditioning(x, hard_conds)
-
-        # Clean up temporary storage
-        del self._temp_context
-        del self._temp_hard_conds
-        del self._temp_x_shape
-        
-        return x
 
     def _apply_iterative_guidance(self, x, t_current, hard_conds):
         """

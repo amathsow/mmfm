@@ -1,52 +1,52 @@
 """
 License: MIT (c) 2025, Amath SOW
 """
-# Standard imports.
 import os
-import pickle
-from datetime import datetime
 import time
-from math import ceil
+from datetime import datetime
 from pathlib import Path
-import einops
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
+
 import torch
-from einops._torch_specific import allow_ops_in_compiled_graph  # requires einops>=0.6.1
-from typing import Tuple, List
-import concurrent.futures
-# Project imports.
-from experiment_launcher import single_experiment_yaml, run_experiment
-from mp_baselines.planners.costs.cost_functions import CostCollision, CostComposite, CostGPTrajectory, CostConstraint
-from mmf.models.flow_matching.flow_matching_model import FlowMatchingModel
-from mmf.trainer.train_loaders import get_dataset, get_model 
-from mmf.utils.loading import load_params_from_yaml
-from torch_robotics.robots import *
-from torch_robotics.torch_utils.seed import fix_random_seed
-from torch_robotics.torch_utils.torch_timer import TimerCUDA
-from torch_robotics.torch_utils.torch_utils import get_torch_device, freeze_torch_model_params
-from torch_robotics.trajectory.metrics import compute_smoothness, compute_path_length, compute_variance_waypoints, \
-    compute_average_acceleration, compute_average_acceleration_from_pos_vel, compute_path_length_from_pos
-from mmf.utils.trajectory_utils import interpolate_traj_via_points
-from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
-from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
-from mmf.planners.multi_agent import CBS, PrioritizedPlanning, GLIDEPlanner, GLIDEParallelPlanner
-from mmf.planners.single_agent import FlowMatchingPlanner
-from mmf.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
-from mmf.common.conflicts import VertexConflict, PointConflict, EdgeConflict
-from mmf.common.trajectory_utils import smooth_trajs, densify_trajs
-from mmf.common import compute_collision_intensity, is_multi_agent_start_goal_states_valid, global_pad_paths, \
-    get_start_goal_pos_circle, get_state_pos_column, get_start_goal_pos_boundary, get_start_goal_pos_random_in_env
-from mmf.common.pretty_print import *
-# Import MMFParams with unique name to avoid conflicts with MMDParams imports in common modules
+from einops._torch_specific import allow_ops_in_compiled_graph
+from torch_robotics import environments
+from torch_robotics.environments import EnvHighways2D
+from torch_robotics.torch_utils.torch_utils import get_torch_device
+from torch_robotics.trajectory.metrics import (
+    compute_average_acceleration_from_pos_vel,
+    compute_path_length_from_pos,
+)
+
+from mmf.common import get_start_goal_pos_random_in_env
+from mmf.common.experiments import (
+    MultiAgentPlanningSingleTrialConfig,
+    MultiAgentPlanningSingleTrialResult,
+    get_result_dir_from_trial_config,
+)
+from mmf.common.pretty_print import GREEN, RESET, YELLOW
+from mmf.common.trajectory_utils import densify_trajs
 from mmf.config.mmf_params import MMFParams as mmf_params
-from mmf.common.experiments import MultiAgentPlanningSingleTrialConfig, MultiAgentPlanningSingleTrialResult, \
-    get_result_dir_from_trial_config, TrialSuccessStatus
-from torch_robotics.environments import *
-from mmf.large_maps import EnvConveyor2DLarge, EnvHighways2DLarge
+from mmf.planners.multi_agent import GLIDEParallelPlanner, GLIDEPlanner, ORCAPlanner, PrioritizedPlanning
+from mmf.planners.single_agent import FlowMatchingEnsemblePlanner, FlowMatchingPlanner
+
 allow_ops_in_compiled_graph()
 TRAINED_MODELS_DIR = 'mmf_trained_models/'
+
+
+def _resolve_model_dir(model_id):
+    """Directory of the trained model for a model id such as 'EnvEmpty2D-RobotPlanarDisk'."""
+    exact_dir = Path(TRAINED_MODELS_DIR) / model_id
+    if exact_dir.is_dir():
+        return str(exact_dir)
+
+    # Keep support for older checkpoints that use a different robot suffix.
+    env_name = model_id.split('-')[0]
+    if exact_dir.parent.is_dir():
+        for candidate in sorted(exact_dir.parent.iterdir()):
+            if candidate.is_dir() and candidate.name.split('-')[0] == env_name:
+                return str(candidate)
+    raise FileNotFoundError(f"Could not find model {model_id} under {exact_dir.parent}")
+
+
 device = 'cuda'
 device = get_torch_device(device)
 tensor_args = {'device': device, 'dtype': torch.float32}
@@ -59,10 +59,8 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # ============================
     # Arguments for the high/low level planner.
     # ============================
-    # GLIDE doesn't use inter-agent constraints (reactive coordination instead)
-    # Set constraint weights to 0 for GLIDE to avoid unnecessary computation
-    is_glide = test_config.multi_agent_planner_class in ["GLIDE", "GLIDE-Parallel"]
-    
+    uses_path_constraints = test_config.multi_agent_planner_class == "PP"
+
     low_level_planner_model_args = {
         'planner_alg': 'flow_matching',
         'n_samples': mmf_params.n_samples,
@@ -70,11 +68,10 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         'use_guidance': mmf_params.use_guidance,
         'n_guide_steps': mmf_params.n_guide_steps,
         'start_guide_fraction': mmf_params.start_guide_fraction,
-        # Cost weights - constraint weights are 0 for GLIDE (no inter-agent constraints)
         'weight_grad_cost_collision': mmf_params.weight_grad_cost_collision,
-        'weight_grad_cost_smoothness': 0.0 if is_glide else mmf_params.weight_grad_cost_smoothness,
-        'weight_grad_cost_constraints': 0.0 if is_glide else mmf_params.weight_grad_cost_constraints,
-        'weight_grad_cost_soft_constraints': 0.0 if is_glide else mmf_params.weight_grad_cost_soft_constraints,
+        'weight_grad_cost_smoothness': mmf_params.weight_grad_cost_smoothness if uses_path_constraints else 0.0,
+        'weight_grad_cost_constraints': mmf_params.weight_grad_cost_constraints if uses_path_constraints else 0.0,
+        'weight_grad_cost_soft_constraints': mmf_params.weight_grad_cost_soft_constraints if uses_path_constraints else 0.0,
         'factor_num_interpolated_points_for_collision': mmf_params.factor_num_interpolated_points_for_collision,
         'sampling_method': mmf_params.sampling_method,
         'trajectory_duration': mmf_params.trajectory_duration,
@@ -91,12 +88,8 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # High-level planner args
     # ============================
     high_level_planner_model_args = {
-        'is_xcbs': True if test_config.multi_agent_planner_class in ["XECBS", "XCBS"] else False,
-        'is_ecbs': True if test_config.multi_agent_planner_class in ["ECBS", "XECBS"] else False,
         'start_time_l': start_time_l,
         'runtime_limit': test_config.runtime_limit,
-        # Use MMD's exact conflict type mapping
-        'conflict_type_to_constraint_types': {PointConflict: {MultiPointConstraint}},
         # Paper figure generation (for GLIDE)
         'generate_paper_figures': getattr(test_config, 'generate_paper_figures', False),
         'paper_figures_dir': getattr(test_config, 'paper_figures_dir', None),
@@ -133,11 +126,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # ============================
     # choose low-level planner class
     # ============================
-    if test_config.single_agent_planner_class == "FlowMatching":
-        low_level_planner_class = FlowMatchingPlanner
-    elif test_config.single_agent_planner_class == "FlowMatchingEnsemble":
-        low_level_planner_class = FlowMatchingEnsemble
-    else:
+    if test_config.single_agent_planner_class not in ("FlowMatching", "FlowMatchingEnsemble"):
         raise ValueError(f'Unknown single agent planner class: {test_config.single_agent_planner_class}')
     # ============================
     # Create reference agent planner (for robot/task)
@@ -160,18 +149,18 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     low_level_planner_model_args['model_ids'] = reference_agent_model_ids  # This matters.
     low_level_planner_model_args['transforms'] = reference_agent_transforms  # This matters.
     
-    if test_config.single_agent_planner_class == "FlowMatching":
-        model_env_name = reference_agent_model_ids[0].split('-')[0]
-        model_dir = None
-        if os.path.exists(TRAINED_MODELS_DIR):
-            for subdir in os.listdir(TRAINED_MODELS_DIR):
-                if model_env_name in subdir:
-                    model_dir = os.path.join(TRAINED_MODELS_DIR, subdir)
-                    break
-        if model_dir is None:
-            raise ValueError(f"Could not find trained model for environment: {model_env_name}")
-        low_level_planner_model_args['model_dir'] = model_dir
-    reference_low_level_planner = low_level_planner_class(**low_level_planner_model_args)
+    # The reference planner supplies the robot and the task used for every
+    # collision check. On a composed map that task has to span the whole tile
+    # grid: points outside the tiles it knows about are reported as being in
+    # collision, which would freeze any agent leaving them.
+    if len(reference_agent_model_ids) > 1:
+        low_level_planner_model_args['model_dirs'] = [
+            _resolve_model_dir(mid) for mid in reference_agent_model_ids]
+        reference_low_level_planner = FlowMatchingEnsemblePlanner(**low_level_planner_model_args)
+        low_level_planner_model_args.pop('model_dirs', None)
+    else:
+        low_level_planner_model_args['model_dir'] = _resolve_model_dir(reference_agent_model_ids[0])
+        reference_low_level_planner = FlowMatchingPlanner(**low_level_planner_model_args)
     reference_task = reference_low_level_planner.task
     reference_robot = reference_low_level_planner.robot
     # ============================
@@ -209,30 +198,37 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         args_i['goal_state_pos'] = goal_l[i]
         args_i['model_ids'] = agent_model_ids_l[i]
         args_i['transforms'] = agent_model_transforms_l[i]
-        model_env_name = agent_model_ids_l[i][0].split('-')[0]
-        model_dir = None
-        if os.path.exists(TRAINED_MODELS_DIR):
-            for subdir in os.listdir(TRAINED_MODELS_DIR):
-                if model_env_name in subdir:
-                    model_dir = os.path.join(TRAINED_MODELS_DIR, subdir)
-                    break
-        if model_dir is None:
-            raise ValueError(f"Could not find trained model for environment: {model_env_name}")
-        args_i['model_dir'] = model_dir
-        low_level_planner_l.append(low_level_planner_class(**args_i))
+
+        # One trained model per tile in this agent's skeleton. A single-tile
+        # skeleton uses the plain planner; a composed map needs the ensemble,
+        # which ties the per-tile segments together at their shared boundaries.
+        model_dirs_i = [_resolve_model_dir(mid) for mid in agent_model_ids_l[i]]
+
+        if len(model_dirs_i) > 1:
+            args_i.pop('model_ids', None)
+            args_i['model_dirs'] = model_dirs_i
+            low_level_planner_l.append(FlowMatchingEnsemblePlanner(**args_i))
+        else:
+            args_i['model_dir'] = model_dirs_i[0]
+            low_level_planner_l.append(FlowMatchingPlanner(**args_i))
     print('Planners creation time:', time.time() - planners_creation_start_time)
     print("\n\n")
     # ============================
     # Create the multi agent planner.
     # ============================
-    if (test_config.multi_agent_planner_class in ["XECBS", "ECBS", "XCBS", "CBS"]):
-        multi_agent_planner_class = CBS
-    elif test_config.multi_agent_planner_class == "PP":
+    if test_config.multi_agent_planner_class == "PP":
         multi_agent_planner_class = PrioritizedPlanning
     elif test_config.multi_agent_planner_class == "GLIDE":
         multi_agent_planner_class = GLIDEPlanner
     elif test_config.multi_agent_planner_class == "GLIDE-Parallel":
         multi_agent_planner_class = GLIDEParallelPlanner
+    elif test_config.multi_agent_planner_class == "GLIDE-RRT":
+        # Classical sampling-based prior: same coordinator, RRT-Connect rails.
+        multi_agent_planner_class = GLIDEPlanner
+        high_level_planner_model_args['rail_source'] = 'rrt'
+    elif test_config.multi_agent_planner_class == "ORCA":
+        # Reactive baseline: no prior, no trajectory optimisation.
+        multi_agent_planner_class = ORCAPlanner
     else:
         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
     planner = multi_agent_planner_class(low_level_planner_l,
@@ -270,21 +266,52 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         # Computed by the environment. If it is a single map, the score is the adherence there.
         # If it is a multi-tile map, the score is the average adherence over all tiles.
         single_trial_result.data_adherence = 0.0
+        TILE_HALF = 1.0  # each trained tile spans [-1, 1] in both axes
         for agent_id in range(num_agents):
             agent_data_adherence = 0.0
+            agent_tiles_scored = 0
+            transforms_a = agent_model_transforms_l[agent_id]
+            n_steps_a = len(agent_model_ids_l[agent_id])
+            pos_all = paths_l[agent_id][:, :2]
+            # Segment the executed path by which tile of the skeleton the agent
+            # is actually in. Fixed `params.horizon` windows assume every tile
+            # takes exactly that many execution steps, which holds only when the
+            # planner steps its trajectory one-to-one. GLIDE tracks its rail at
+            # its own pace -- three tiles can take 250-580 steps -- so fixed
+            # windows score the wrong stretch of path entirely. Tile membership
+            # also handles skeletons that revisit a tile, where the points
+            # belonging to one tile are not contiguous.
+            seg_start = [0] * n_steps_a
+            seg_end = [0] * n_steps_a
+            k = 0
+            for t in range(pos_all.shape[0]):
+                if k + 1 < n_steps_a:
+                    nxt = transforms_a[k + 1][:2]
+                    if bool((torch.abs(pos_all[t] - nxt) <= TILE_HALF).all()):
+                        seg_end[k] = t
+                        k += 1
+                        seg_start[k] = t
+            seg_end[k] = pos_all.shape[0]
             for skeleton_step, agent_model_id in enumerate(agent_model_ids_l[agent_id]):
                 agent_model_transform = agent_model_transforms_l[agent_id][skeleton_step]
-                agent_start_time = start_time_l[agent_id]
-                single_tile_traj_len = params.horizon
-                agent_path_in_model_frame = (paths_l[agent_id].clone()[
-                                             agent_start_time + skeleton_step * single_tile_traj_len:
-                                             agent_start_time + (skeleton_step + 1) * single_tile_traj_len, :2] -
-                                             agent_model_transform)
+                agent_path_in_model_frame = (
+                    paths_l[agent_id].clone()[seg_start[skeleton_step]:seg_end[skeleton_step], :2]
+                    - agent_model_transform)
+                if agent_path_in_model_frame.shape[0] < 2:
+                    continue
                 model_env_name = agent_model_id.split('-')[0]
                 kwargs = {'tensor_args': tensor_args}
-                env_object = eval(model_env_name)(**kwargs)
-                agent_data_adherence += env_object.compute_traj_data_adherence(agent_path_in_model_frame)
-            agent_data_adherence /= len(agent_model_ids_l[agent_id])
+                env_object = getattr(environments, model_env_name)(**kwargs)
+                try:
+                    agent_data_adherence += env_object.compute_traj_data_adherence(
+                        agent_path_in_model_frame)
+                    agent_tiles_scored += 1
+                except Exception as e:
+                    # Adherence is a reported metric, not part of the solution.
+                    # A failure here must not discard an otherwise valid trial.
+                    print(f"  (adherence skipped for agent {agent_id} tile "
+                          f"{skeleton_step}: {e})")
+            agent_data_adherence /= max(agent_tiles_scored, 1)
             single_trial_result.data_adherence += agent_data_adherence
         single_trial_result.data_adherence /= num_agents
         # CT nodes expanded.
@@ -343,7 +370,7 @@ if __name__ == '__main__':
     test_config_single_tile = MultiAgentPlanningSingleTrialConfig()
     test_config_single_tile.num_agents = 20
     test_config_single_tile.instance_name = "test"
-    test_config_single_tile.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
+    test_config_single_tile.multi_agent_planner_class = "GLIDE"
     test_config_single_tile.single_agent_planner_class = "FlowMatching"
     test_config_single_tile.stagger_start_time_dt = 0
     test_config_single_tile.runtime_limit = 60 * 10  # 10 minutes
@@ -406,6 +433,6 @@ if __name__ == '__main__':
             (torch.tensor([[0, 0.8], [0, 0.3], [0, -0.3], [0, -0.8]], **tensor_args),
              torch.tensor([[0, -0.8], [0, -0.3], [0, 0.3], [0, 0.8]], **tensor_args))
         print(test_config_multiple_tiles.start_state_pos_l)
-        test_config_multiple_tiles.multi_agent_planner_class = "GLIDE"  # "PP", "CBS", "GLIDE", "GLIDE-Parallel"
+        test_config_multiple_tiles.multi_agent_planner_class = "GLIDE"
         run_multi_agent_trial(test_config_multiple_tiles)
         print(GREEN, 'OK.', RESET)

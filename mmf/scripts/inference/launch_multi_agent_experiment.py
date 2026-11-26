@@ -31,8 +31,10 @@ import time
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../..', 'mmd'))
 
 # Project includes.
-from mmd.common.experiments import MultiAgentPlanningExperimentConfig
-from mmd.common.experiments.experiment_utils import *
+from mmf.common.experiments import (
+    MultiAgentPlanningExperimentConfig,
+    combine_and_save_results_for_experiment,
+)
 from mmf.scripts.inference.inference_multi_agent import run_multi_agent_trial
 
 
@@ -40,7 +42,8 @@ def run_multi_agent_experiment(experiment_config: MultiAgentPlanningExperimentCo
     # Run the multi-agent planning experiment.
     startt = time.time()
     # Create the experiment config.
-    experiment_config.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
+    if experiment_config.time_str is None:
+        experiment_config.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
     # Get single trial configs from the experiment config.
     single_trial_configs = experiment_config.get_single_trial_configs_from_experiment_config()
     # So let's run sequentially.
@@ -90,8 +93,8 @@ if __name__ == "__main__":
     # experiment_config.instance_name = "EnvTestFourByFourRobotPlanarDiskRandom"
 
     experiment_config.stagger_start_time_dt = 0
-    experiment_config.multi_agent_planner_class_l = ["XECBS"]  # , "ECBS", "PP", "XCBS", "CBS"]
-    experiment_config.single_agent_planner_class = "MPDEnsemble"
+    experiment_config.multi_agent_planner_class_l = ["GLIDE"]
+    experiment_config.single_agent_planner_class = "FlowMatching"
     experiment_config.runtime_limit = 60 * 3
     experiment_config.num_trials_per_combination = 1
     experiment_config.render_animation = True

@@ -1,0 +1,226 @@
+diff --git a/mmd/common/experiments/experiments.py b/mmd/common/experiments/experiments.py
+index 7742915..9dc35b5 100644
+--- a/mmd/common/experiments/experiments.py
++++ b/mmd/common/experiments/experiments.py
+@@ -70,7 +70,17 @@ class MultiAgentPlanningExperimentConfig:
+         for num_agents in self.num_agents_l:
+             # Get num_trials_per_combination x (starts and goals) that instances with different planners will use.
+             start_state_pos_l_l, goal_state_pos_l_l, global_model_ids_l_l, agent_skeleton_l_l = [], [], [], []
+-            for _ in range(self.num_trials_per_combination):
++            for trial_idx in range(self.num_trials_per_combination):
++                # CRITICAL: Set deterministic seed for reproducibility across MMD/MMF runs
++                # Seed = f(num_agents, trial_idx) ensures same scenario for same trial
++                seed = num_agents * 1000 + trial_idx
++                torch.manual_seed(seed)
++                np.random.seed(seed)
++                # Also seed CUDA RNG for consistency across processes
++                if torch.cuda.is_available():
++                    torch.cuda.manual_seed(seed)
++                    torch.cuda.manual_seed_all(seed)
++
+                 start_state_pos_l, goal_state_pos_l, global_model_ids, agent_skeleton_l = get_planning_problem(
+                     self.instance_name, num_agents)
+                 start_state_pos_l_l.append(start_state_pos_l)
+diff --git a/mmd/common/multi_agent_utils.py b/mmd/common/multi_agent_utils.py
+index 7c8a783..eef9426 100644
+--- a/mmd/common/multi_agent_utils.py
++++ b/mmd/common/multi_agent_utils.py
+@@ -81,16 +81,23 @@ def is_multi_agent_start_goal_states_valid(reference_robot,
+         print('Goal states are in collision.')
+         print("The collision matrix is", goals_collision_matrix)
+         return False
+-    starts_world_collisions = reference_task.compute_collision(torch.stack(start_state_pos_l))
+-    if torch.any(starts_world_collisions):
+-        print('Start states are in collision with the world.')
+-        print("The collision matrix is", starts_world_collisions)
+-        return False
+-    goals_world_collisions = reference_task.compute_collision(torch.stack(goal_state_pos_l))
+-    if torch.any(goals_world_collisions):
+-        print('Goal states are in collision with the world.')
+-        print("The collision matrix is", goals_world_collisions)
+-        return False
++    # World-collision check is only valid in single-tile mode.
++    # For multi-tile, global positions extend beyond [-1, 1]² and the
++    # reference_task SDF covers only tile (0,0), so out-of-tile positions
++    # would be falsely flagged as world collisions.
++    all_pos = torch.stack(start_state_pos_l + goal_state_pos_l)
++    is_single_tile = torch.all(all_pos.abs() <= 1.0 + 0.05)
++    if is_single_tile:
++        starts_world_collisions = reference_task.compute_collision(torch.stack(start_state_pos_l))
++        if torch.any(starts_world_collisions):
++            print('Start states are in collision with the world.')
++            print("The collision matrix is", starts_world_collisions)
++            return False
++        goals_world_collisions = reference_task.compute_collision(torch.stack(goal_state_pos_l))
++        if torch.any(goals_world_collisions):
++            print('Goal states are in collision with the world.')
++            print("The collision matrix is", goals_world_collisions)
++            return False
+     return True
+
+
+@@ -145,12 +152,14 @@ def global_pad_paths(path_l: List[torch.Tensor],
+
+ def get_start_goal_pos_circle(num_agents: int, radius=0.8):
+     # These are all in the local tile frame.
++    # Use CPU instead of hardcoded CUDA for compatibility
++    device = 'cpu' if not torch.cuda.is_available() else 'cuda'
+     start_l = [torch.tensor([radius * np.cos(2 * torch.pi * i / num_agents),
+                              radius * np.sin(2 * torch.pi * i / num_agents)],
+-                            dtype=torch.float32, device='cuda') for i in range(num_agents)]
++                            dtype=torch.float32, device=device) for i in range(num_agents)]
+     goal_l = [torch.tensor([radius * np.cos(2 * torch.pi * i / num_agents + torch.pi),
+                             radius * np.sin(2 * torch.pi * i / num_agents + torch.pi)],
+-                           dtype=torch.float32, device='cuda') for i in range(num_agents)]
++                           dtype=torch.float32, device=device) for i in range(num_agents)]
+     return start_l, goal_l
+
+
+diff --git a/mmd/config/mmd_experiment_configs.py b/mmd/config/mmd_experiment_configs.py
+index 4bdfc62..2593c7d 100644
+--- a/mmd/config/mmd_experiment_configs.py
++++ b/mmd/config/mmd_experiment_configs.py
+@@ -100,6 +100,17 @@ class EnvEmpty2DRobotPlanarDiskBoundary(MMDPlanningProblemConfig):
+         return start_state_pos_l, goal_state_pos_l, global_model_ids, agent_skeleton_l
+
+
++class EnvConveyor2DRobotPlanarDiskCircle(MMDPlanningProblemConfig):
++    def __init__(self):
++        self.name = "EnvConveyor2D_RobotPlanarDisk_Circle"
++
++    def get_planning_problem(self, num_agents):
++        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(num_agents, radius=0.8)
++        global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
++        agent_skeleton_l = [[[0, 0]]] * num_agents
++        return start_state_pos_l, goal_state_pos_l, global_model_ids, agent_skeleton_l
++
++
+ class EnvConveyor2DRobotPlanarDiskBoundary(MMDPlanningProblemConfig):
+     def __init__(self):
+         self.name = "EnvConveyor2D_RobotPlanarDisk_Boundary"
+@@ -125,6 +136,17 @@ class EnvConveyor2DRobotPlanarDiskRandom(MMDPlanningProblemConfig):
+         return start_state_pos_l, goal_state_pos_l, global_model_ids, agent_skeleton_l
+
+
++class EnvDropRegion2DRobotPlanarDiskCircle(MMDPlanningProblemConfig):
++    def __init__(self):
++        self.name = "EnvDropRegion2D_RobotPlanarDisk_Circle"
++
++    def get_planning_problem(self, num_agents):
++        start_state_pos_l, goal_state_pos_l = get_start_goal_pos_circle(num_agents, radius=0.8)
++        global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
++        agent_skeleton_l = [[[0, 0]]] * num_agents
++        return start_state_pos_l, goal_state_pos_l, global_model_ids, agent_skeleton_l
++
++
+ class EnvDropRegion2DRobotPlanarDiskRandom(MMDPlanningProblemConfig):
+     def __init__(self):
+         self.name = "EnvDropRegion2D_RobotPlanarDisk_Random"
+diff --git a/mmd/config/mmd_params.py b/mmd/config/mmd_params.py
+index 2cc8ee1..4cfb483 100644
+--- a/mmd/config/mmd_params.py
++++ b/mmd/config/mmd_params.py
+@@ -43,7 +43,7 @@ class MMDParams:
+     weight_grad_cost_soft_constraints = 2e-2
+     factor_num_interpolated_points_for_collision = 1.5
+     trajectory_duration = 5.0
+-    device = 'cuda'
++    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+     debug = True
+     seed = 18
+     results_dir = 'logs'
+diff --git a/mmd/datasets/trajectories.py b/mmd/datasets/trajectories.py
+index 62bc1d4..f11fdfd 100644
+--- a/mmd/datasets/trajectories.py
++++ b/mmd/datasets/trajectories.py
+@@ -3,8 +3,8 @@ From https://github.com/jacarvalho/mpd-public
+ """
+ import abc
+ import os.path
++from pathlib import Path
+
+-import git
+ import numpy as np
+ import torch
+ from torch.utils.data import Dataset
+@@ -16,8 +16,7 @@ from torch_robotics.environments.env_base import EnvBase
+ from torch_robotics.tasks.tasks import PlanningTask
+ from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
+
+-repo = git.Repo('.', search_parent_directories=True)
+-dataset_base_dir = os.path.join(repo.working_dir, 'data_trajectories')
++dataset_base_dir = Path(__file__).resolve().parents[2] / 'data_trajectories'
+
+
+ class TrajectoryDatasetBase(Dataset, abc.ABC):
+diff --git a/mmd/planners/single_agent/mpd.py b/mmd/planners/single_agent/mpd.py
+index fb4ac7d..f7d4eb6 100644
+--- a/mmd/planners/single_agent/mpd.py
++++ b/mmd/planners/single_agent/mpd.py
+@@ -277,6 +277,9 @@ class MPD(SingleAgentPlanner):
+         self.hard_conds = hard_conds
+         self.model = model
+         self.n_support_points = n_support_points
++        # Exposed so that coordinators which advance along a trajectory in time
++        # (e.g. GLIDE) can read the timestep, as they do from FlowMatchingPlanner.
++        self.dt = dt
+         self.t_start_guide = t_start_guide
+         self.n_guide_steps = n_guide_steps
+         self.guide = guide
+diff --git a/scripts/inference/inference_multi_agent.py b/scripts/inference/inference_multi_agent.py
+index 82e4da1..74d8153 100644
+--- a/scripts/inference/inference_multi_agent.py
++++ b/scripts/inference/inference_multi_agent.py
+@@ -59,6 +59,10 @@ from torch_robotics.visualizers.planning_visualizer import PlanningVisualizer
+ from torch_robotics.robots.robot_planar_disk import RobotPlanarDisk
+ from mmd.planners.multi_agent import CBS, PrioritizedPlanning
+ from mmd.planners.single_agent import MPD, MPDEnsemble
++# GLIDE coordinator, used here with the diffusion (MPD) prior for the
++# cross-ablation that pairs a diffusion prior with SCP coordination.
++from mmf.planners.multi_agent.glide import GLIDEPlanner
++from mmf.planners.multi_agent.glide_parallel import GLIDEParallelPlanner
+ from mmd.common.constraints import MultiPointConstraint, VertexConstraint, EdgeConstraint
+ from mmd.common.conflicts import VertexConflict, PointConflict, EdgeConflict
+ from mmd.common.trajectory_utils import smooth_trajs, densify_trajs
+@@ -244,6 +248,10 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
+         multi_agent_planner_class = CBS
+     elif test_config.multi_agent_planner_class == "PP":
+         multi_agent_planner_class = PrioritizedPlanning
++    elif test_config.multi_agent_planner_class == "GLIDE":
++        multi_agent_planner_class = GLIDEPlanner
++    elif test_config.multi_agent_planner_class == "GLIDE-Parallel":
++        multi_agent_planner_class = GLIDEParallelPlanner
+     else:
+         raise ValueError(f'Unknown multi agent planner class: {test_config.multi_agent_planner_class}')
+     planner = multi_agent_planner_class(low_level_planner_l,
+@@ -258,6 +266,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
+     startt = time.time()
+     paths_l, num_ct_expansions, trial_success_status, num_collisions_in_solution = \
+         planner.plan(runtime_limit=test_config.runtime_limit)
++    trial_success_status = TrialSuccessStatus[trial_success_status.name]
+     planning_time = time.time() - startt
+     # Print planning times.
+     print(GREEN, 'Planning times:', planning_time, RESET)
+@@ -311,6 +320,8 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
+                                              agent_start_time + skeleton_step * single_tile_traj_len:
+                                              agent_start_time + (skeleton_step + 1) * single_tile_traj_len, :2] -
+                                              agent_model_transform)
++                if agent_path_in_model_frame.shape[0] == 0:
++                    continue  # path too short for this skeleton step (stagger offset)
+                 model_env_name = agent_model_id.split('-')[0]
+                 kwargs = {'tensor_args': tensor_args}
+                 env_object = eval(model_env_name)(**kwargs)
+diff --git a/scripts/inference/launch_multi_agent_experiment.py b/scripts/inference/launch_multi_agent_experiment.py
+index 19f3ba8..6e10a5f 100644
+--- a/scripts/inference/launch_multi_agent_experiment.py
++++ b/scripts/inference/launch_multi_agent_experiment.py
+@@ -32,7 +32,8 @@ def run_multi_agent_experiment(experiment_config: MultiAgentPlanningExperimentCo
+     # Run the multi-agent planning experiment.
+     startt = time.time()
+     # Create the experiment config.
+-    experiment_config.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
++    if experiment_config.time_str is None:
++        experiment_config.time_str = datetime.now().strftime("%Y-%m-%d-%H-%M-%S")
+     # Get single trial configs from the experiment config.
+     single_trial_configs = experiment_config.get_single_trial_configs_from_experiment_config()
+     # So let's run sequentially.

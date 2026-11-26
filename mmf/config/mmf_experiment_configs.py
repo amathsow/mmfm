@@ -27,10 +27,10 @@ import numpy as np
 import torch
 
 # Project imports.
-from mmf.config.mmf_params import MMFParams as params
 from mmf.common.multi_agent_utils import *
 from torch_robotics.environments import *
 from torch_robotics.environments.env_highways_2d import EnvHighways2D
+from torch_robotics.torch_utils.torch_utils import DEFAULT_TENSOR_ARGS
 
 
 def get_planning_problem(planning_problem_class_name: str,
@@ -68,7 +68,7 @@ class EnvEmpty2DRobotPlanarDiskRandom(MMDPlanningProblemConfig):
     def get_planning_problem(self, num_agents):
         start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(num_agents=num_agents,
                                                                                env_class=EnvEmpty2D,
-                                                                               tensor_args=params.tensor_args,
+                                                                               tensor_args=DEFAULT_TENSOR_ARGS,
                                                                                margin=0.15)
         global_model_ids = [['EnvEmpty2D-RobotPlanarDisk']]
         agent_skeleton_l = [[[0, 0]]] * num_agents
@@ -82,7 +82,7 @@ class EnvHighways2DRobotPlanarDiskRandom(MMDPlanningProblemConfig):
     def get_planning_problem(self, num_agents):
         start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(num_agents=num_agents,
                                                                                env_class=EnvHighways2D,
-                                                                               tensor_args=params.tensor_args,
+                                                                               tensor_args=DEFAULT_TENSOR_ARGS,
                                                                                margin=0.15)
         global_model_ids = [['EnvHighways2D-RobotPlanarDisk']]
         agent_skeleton_l = [[[0, 0]]] * num_agents
@@ -129,7 +129,7 @@ class EnvConveyor2DRobotPlanarDiskRandom(MMDPlanningProblemConfig):
     def get_planning_problem(self, num_agents):
         start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(num_agents=num_agents,
                                                                                  env_class=EnvConveyor2D,
-                                                                                 tensor_args=params.tensor_args,
+                                                                                 tensor_args=DEFAULT_TENSOR_ARGS,
                                                                                  margin=0.15)
         global_model_ids = [['EnvConveyor2D-RobotPlanarDisk']]
         agent_skeleton_l = [[[0, 0]]] * num_agents
@@ -154,7 +154,7 @@ class EnvDropRegion2DRobotPlanarDiskRandom(MMDPlanningProblemConfig):
     def get_planning_problem(self, num_agents):
         start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(num_agents=num_agents,
                                                                                  env_class=EnvDropRegion2D,
-                                                                                 tensor_args=params.tensor_args,
+                                                                                 tensor_args=DEFAULT_TENSOR_ARGS,
                                                                                  margin=0.15)
         global_model_ids = [['EnvDropRegion2D-RobotPlanarDisk']]
         agent_skeleton_l = [[[0, 0]]] * num_agents
@@ -236,7 +236,7 @@ class EnvTestTwoByTwoRobotPlanarDiskRandom(MMDPlanningProblemConfig):
         # Get random starts and goals as if all start tiles and goal tiles are in highways.
         start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(num_agents=num_agents,
                                                                                env_class=EnvHighways2D,
-                                                                               tensor_args=params.tensor_args,
+                                                                               tensor_args=DEFAULT_TENSOR_ARGS,
                                                                                margin=0.2,
                                                                                obstacle_margin=0.2)
 
@@ -292,7 +292,7 @@ class EnvTestThreeByThreeRobotPlanarDiskRandom(MMDPlanningProblemConfig):
         # Get random starts and goals as if all start tiles and goal tiles are in highways.
         start_state_pos_l, goal_state_pos_l = get_start_goal_pos_random_in_env(num_agents=num_agents,
                                                                                env_class=EnvHighways2D,
-                                                                               tensor_args=params.tensor_args,
+                                                                               tensor_args=DEFAULT_TENSOR_ARGS,
                                                                                margin=0.2,
                                                                                obstacle_margin=0.2)
 

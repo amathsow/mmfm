@@ -10,7 +10,7 @@ import matplotlib.pyplot as plt
 import torch
 import numpy as np
 from typing import Tuple, List, Optional
-from enum import Enum
+from dataclasses import dataclass, field
 import concurrent.futures
 from mmf.common.experiments import TrialSuccessStatus
 # Project imports.
@@ -21,7 +21,6 @@ from mmf.common.experiences import PathExperience, PathBatchExperience
 from mmf.common.pretty_print import *
 from mmf.common import densify_trajs, smooth_trajs, is_multi_agent_start_goal_states_valid, global_pad_paths
 from mmf.config.mmf_params import MMFParams as params
-from mmf.planners.multi_agent.cbs import SearchState  # Holding multi-agent paths and constraints information.
 from mmf.planners.single_agent.flow_matching_planner import (
     FlowMatchingPlanner,
 )
@@ -31,6 +30,13 @@ RED = '\033[91m'
 GREEN = '\033[92m'
 YELLOW = '\033[93m'
 RESET = '\033[0m'
+
+@dataclass
+class _SearchState:
+    path_bl: list = field(default_factory=list)
+    ix_best_path_in_batch_l: list = field(default_factory=list)
+    conflict_l: list = field(default_factory=list)
+
 
 class PrioritizedPlanning:
     """
@@ -146,7 +152,7 @@ class PrioritizedPlanning:
         success_status = TrialSuccessStatus.UNKNOWN
 
         # Create root SearchState to store planned paths
-        root = SearchState([], [])
+        root = _SearchState()
 
         # Plan agents sequentially in priority order (by agent ID)
         for i in range(self.num_agents):
@@ -183,12 +189,12 @@ class PrioritizedPlanning:
             
             # Check if this agent should use another path with fewer conflicts 
             for ix_traj in planner_output.trajs_final_free_idxs:
-                temp_state = root.get_copy()
+                temp_state = _SearchState(
+                    path_bl=root.path_bl,
+                    ix_best_path_in_batch_l=root.ix_best_path_in_batch_l.copy(),
+                )
                 temp_state.ix_best_path_in_batch_l[i] = ix_traj
                 conflict_l = self.get_conflicts(temp_state)
-                if root.conflict_l is None:
-                    root.ix_best_path_in_batch_l[i] = ix_traj
-                    root.conflict_l = conflict_l
                 if len(conflict_l) < len(root.conflict_l):
                     print(f'{GREEN}Found a path with fewer conflicts: {len(conflict_l)} < {len(root.conflict_l)}{RESET}')
                     root.ix_best_path_in_batch_l[i] = ix_traj
@@ -223,7 +229,7 @@ class PrioritizedPlanning:
         return best_path_l, 0, success_status, len(conflict_l)
 
 
-    def create_soft_constraints_from_other_agents_paths(self, state: SearchState, agent_id: int) -> List[MultiPointConstraint]:
+    def create_soft_constraints_from_other_agents_paths(self, state: _SearchState, agent_id: int) -> List[MultiPointConstraint]:
         """
         Create soft constraints from the paths of other agents.
         """
@@ -265,7 +271,7 @@ class PrioritizedPlanning:
 
 
 
-    def get_conflicts(self, state: SearchState) -> List[Conflict]:
+    def get_conflicts(self, state: _SearchState) -> List[Conflict]:
         """
         Find conflicts between paths.
         """

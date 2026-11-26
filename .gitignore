@@ -5,13 +5,15 @@
 mmd/
 
 # ===== Documentation =====
-docs/
+/docs/
 
 # ===== Data and Models =====
 # Training data and trajectories
 data_trajectories/
 data_trained_models/
-mmf_trained_models/  # MMF trained models directory
+# Track the experiment configuration beside locally stored checkpoints.
+/mmf_trained_models/*/*
+!/mmf_trained_models/*/args.yaml
 
 # Model checkpoints and logs
 logs/
@@ -304,12 +306,16 @@ dataset/
 *.npy
 
 # Experiment outputs
-experiments/
+/experiments/
 experiment_*/
 runs_*/
 
 # Debug and temporary files
 debug_*/
+/error_*.txt
+/mmd_paper.pdf
+/ra-l major revision/
+/experiments_multitile/*.sh
 test_enhanced_flow_matching.py
 *.tmp
 
@@ -322,4 +328,12 @@ config_local.yaml
 
 # SLURM job files
 slurm-*.out
-*.slurm 
+*.slurm
+
+# Generated experiment tables stay local.
+*.csv
+
+# Publish only the EMA weights selected by the paper's model configurations.
+!/mmf_trained_models/*/checkpoints/
+/mmf_trained_models/*/checkpoints/*
+!/mmf_trained_models/*/checkpoints/ema_model_current_state_dict.pth
