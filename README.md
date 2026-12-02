@@ -81,6 +81,13 @@ Python-RVO2 bindings, which provide `import rvo2`.
 
 ## 2) Dataset Preparation
 
+Download `glide-trajectories.zip` from the [GLIDE trajectory dataset release](https://github.com/amathsow/mmfm/releases/tag/glide-data-v1).
+Place it in the repository root and extract it to install the datasets for all five maps.
+
+```bash
+unzip glide-trajectories.zip
+```
+
 MMF training expects trajectories under:
 
 ```text
