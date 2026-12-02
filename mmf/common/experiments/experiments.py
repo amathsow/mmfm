@@ -143,6 +143,8 @@ class MultiAgentPlanningSingleTrialConfig:
     global_model_ids = []
     # The model coord skeleton for each agent.
     agent_skeleton_l = []
+    # Optional training run directory for a single-map trial.
+    model_dir = None
     # Coordinate scale for large-map reuse of a smaller trained model (default 1.0 = no scaling).
     coord_scale = 1.0
 

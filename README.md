@@ -1,6 +1,18 @@
 # GLIDE: Generative Learned Inertial Decoupled Execution for Multi-Robot Motion Planning
 
-This repository provides the official codebase for GLIDE, a flow-matching-based framework for scalable multi-robot motion planning. It includes single-robot rail generation, multi-agent coordination (`GLIDE` and `GLIDE-Parallel`), and scripts for dataset preparation, training, and evaluation.
+GLIDE plans motion for robot teams in two stages. Optimal-transport flow matching generates an obstacle-aware reference trajectory for each robot. Mass-weighted sequential convex programming (SCP) adjusts those trajectories to resolve conflicts between robots.
+
+## GLIDE in action
+
+![GLIDE execution figure from the paper showing five robots generating reference rails and coordinating a circle swap](demos/glide2.png)
+
+These animations show GLIDE on three maps with random starts and goals or a symmetric circle swap.
+
+| Empty · Random placement | Conveyor · Circle swap |
+| :---: | :---: |
+| <img src="demos/empty_random.gif" width="400" alt="GLIDE on the Empty map with random starts and goals"> | <img src="demos/conveyor_circle.gif" width="400" alt="GLIDE on the Conveyor map in a circle swap"> |
+| **Highways · Random placement** | **Highways · Circle swap** |
+| <img src="demos/highway_random.gif" width="400" alt="GLIDE on the Highways map with random starts and goals"> | <img src="demos/highway_circle.gif" width="400" alt="GLIDE on the Highways map in a circle swap"> |
 
 ## 1) Installation
 
@@ -39,6 +51,7 @@ package, then apply the benchmark patch to the pinned revision.
 
 ```bash
 git clone https://github.com/yoraish/mmd.git mmd
+# Use the upstream MMD revision that the GLIDE benchmark patch was tested against.
 git -C mmd checkout 5c2597eb3e2def9f0a87d7972811d340343c0738
 git -C mmd apply ../patches/mmd-glide.patch
 ```
@@ -129,60 +142,54 @@ python mmf/scripts/train_flow_matching/train.py \
   --results_dir logs
 ```
 
-## 4) Evaluation
+### Test a trained checkpoint
 
-Run the commands below from the repository root. GLIDE inference loads the
-trajectory dataset listed in each model's `args.yaml` and its weights from
-`mmf_trained_models/<MODEL_ID>/checkpoints/`. Each released checkpoint is named
-`ema_model_current_state_dict.pth`. For diffusion baselines, place the MMD
-models under `mmd/data_trained_models/` following the MMD layout. The repository
-ships with the five flow-matching EMA checkpoints used for inference. Place
-the trajectory datasets in the paths in Section 2.
-
-A small GLIDE run on the Empty map uses one two-robot trial.
+From the repository root, run one two-robot GLIDE trial before launching the
+paper benchmarks. Point `--model-dir` to the training run directory that
+contains `args.yaml` and `checkpoints/`. The command below uses `logs/0`,
+the output directory for the custom training example above.
 
 ```bash
-python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
-  --test --mmf-only --envs EnvEmpty2DRobotPlanarDiskCircle --agents 2
+python mmf/scripts/inference/inference_multi_agent.py --model-dir logs/0 --agents 2
 ```
 
-### Experiment 1 — FM and ODE solver ablation
+GLIDE uses the map from the checkpoint's training dataset and saves the trial
+results and a trajectory image under `results/`. Add `--animate` for a GIF.
+Omit `--model-dir` to use the released Empty-map checkpoint.
 
-Run `launch_fm_ode_experiment.py` for Euler, RK4, and RK45 on Empty and
-Highways. The default uses 50 start–goal pairs, 64 candidates per pair,
-step budgets of 5, 10, 15, and 25, and the 25-step DDPM reference. The
-runner saves the CSV and figure under `fm_ode_results/`.
+## 4) Evaluation
+
+Run these commands from the repository root. Set up the trajectory datasets as
+described in Section 2. Diffusion baselines also need the MMD checkpoints under
+`mmd/data_trained_models/`. Run a launcher with `--help` to see its options.
+
+### Experiment 1 — ODE solver ablation
+
+Compares Euler, RK4, and RK45 for flow matching, with DDPM as a reference.
 
 ```bash
 python mmf/scripts/inference/launch_fm_ode_experiment.py
 ```
 
-### Experiment 2 — Mass, SCP, and safety certifier
+### Experiment 2 — Coordination ablation
 
-Run all four coordination variants on Conveyor with 20 trials per setting
-and a 600-second limit. The agent counts below match the plotted panels.
+Tests the effects of dynamic mass, SCP, and the safety certifier. Choose
+`random` or `circle` with `--placement`.
 
 ```bash
-python mmf/scripts/inference/launch_ablation_experiment.py \
-  --placement random --agents 5,10,20,25,30
-python mmf/scripts/inference/launch_ablation_experiment.py \
-  --placement circle --agents 5,10,15,20,25,30
+python mmf/scripts/inference/launch_ablation_experiment.py --placement random
 ```
-
-Use `plot_ablation.py --csv PATH` on each run's `ablation_combined.csv`
-under `ablation_results/`.
 
 ### Experiment 3 — GLIDE variants and composed maps
 
-Run the single-map variant comparison on Empty and Conveyor with 10, 20,
-30, 40, and 45 robots, 20 trials per setting, and a 900-second limit.
+Compare GLIDE and GLIDE-Parallel on single maps.
 
 ```bash
 python mmf/scripts/inference/launch_glide_parallel_comparison_experiment.py
-python mmf/scripts/inference/plot_glide_parallel_comparison.py --latest
 ```
 
-Run any of the following commands for a 3×3 map with 20 robots and one seed.
+Compare the two variants with MMD-ECBS on a composed map. Adjust the final
+arguments to choose the number of seeds and robots.
 
 ```bash
 GLIDE_VARIANT=GLIDE python experiments_multitile/sweep_tiles.py 3x3 1 20
@@ -190,44 +197,16 @@ GLIDE_VARIANT=GLIDE-Parallel python experiments_multitile/sweep_tiles.py 3x3 1 2
 python experiments_multitile/sweep_mmd_tiles.py 3x3 ECBS 1 20
 ```
 
-The final arguments select the number of seeds and the fleet size. Set
-`START_SEED` to choose the first seed. The runners save per-trial CSVs under
-`comparison_results/revision/`.
+### Experiment 4 — Planner comparison
 
-### Experiment 4 — Learned and classical baselines
-
-Run the learned comparison for 5–30 robots in increments of five, with 20
-trials per setting and a 900-second limit. The MMD planner named `GLIDE`
-pairs diffusion rails with the SCP coordinator.
+Compare GLIDE and GLIDE-Parallel with learned baselines, including
+MMD+SCP (`GLIDE` in the MMD planner list). The second command selects
+the classical baselines RRT+SCP and ORCA.
 
 ```bash
-python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
-  --placement random --trials 20 \
-  --mmf-planners GLIDE,GLIDE-Parallel,PP --mmd-planners ECBS,PP,GLIDE
-python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
-  --placement circle --trials 20 \
-  --envs EnvEmpty2DRobotPlanarDiskCircle,EnvConveyor2DRobotPlanarDiskCircle \
-  --mmf-planners GLIDE,GLIDE-Parallel,PP --mmd-planners ECBS,PP,GLIDE
+python mmf/scripts/inference/launch_mapf_comparison_experiment.py --mmd-planners ECBS,PP,GLIDE
+python mmf/scripts/inference/launch_mapf_comparison_experiment.py --mmf-only --mmf-planners GLIDE,GLIDE-Parallel,GLIDE-RRT,ORCA
 ```
-
-Use `plot_mapf_comparison.py --csv PATH` on each placement's CSV in
-`comparison_results/`. For the classical table, run 30 robots over 10 trials
-on Empty, Highways, and Conveyor with random placement, plus Conveyor with
-circle placement.
-
-```bash
-python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
-  --mmf-only --placement random --agents 30 --trials 10 \
-  --mmf-planners GLIDE,GLIDE-Parallel,GLIDE-RRT,ORCA
-python mmf/scripts/inference/launch_mapf_comparison_experiment.py \
-  --mmf-only --placement circle --agents 30 --trials 10 \
-  --envs EnvConveyor2DRobotPlanarDiskCircle \
-  --mmf-planners GLIDE,GLIDE-Parallel,GLIDE-RRT,ORCA
-```
-
-The comparison launcher saves trial outputs in `results/` and, for diffusion
-baselines, in `mmd/scripts/inference/results/`. It writes aggregate CSVs to
-`comparison_results/`.
 
 ## 5) Credits and References
 

@@ -139,6 +139,14 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         reference_agent_model_ids[skeleton_step] = global_model_ids[skeleton_model_coord[0]][
             skeleton_model_coord[1]]
     reference_agent_model_ids = [reference_agent_model_ids[i] for i in range(len(reference_agent_model_ids))]
+    model_dir = getattr(test_config, 'model_dir', None)
+    if model_dir is not None and len(reference_agent_model_ids) != 1:
+        raise ValueError('A custom model directory requires a single-map trial.')
+    model_dirs_by_id = {
+        model_id: model_dir or _resolve_model_dir(model_id)
+        for model_id in dict.fromkeys(reference_agent_model_ids)
+    }
+
     # Create the reference low level planner.
     print("Creating reference agent stuff.")
     low_level_planner_model_args['start_state_pos'] = torch.tensor([0.5, 0.9], **tensor_args)  # This does not matter.
@@ -152,11 +160,11 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
     # collision, which would freeze any agent leaving them.
     if len(reference_agent_model_ids) > 1:
         low_level_planner_model_args['model_dirs'] = [
-            _resolve_model_dir(mid) for mid in reference_agent_model_ids]
+            model_dirs_by_id[mid] for mid in reference_agent_model_ids]
         reference_low_level_planner = FlowMatchingEnsemblePlanner(**low_level_planner_model_args)
         low_level_planner_model_args.pop('model_dirs', None)
     else:
-        low_level_planner_model_args['model_dir'] = _resolve_model_dir(reference_agent_model_ids[0])
+        low_level_planner_model_args['model_dir'] = model_dirs_by_id[reference_agent_model_ids[0]]
         reference_low_level_planner = FlowMatchingPlanner(**low_level_planner_model_args)
     reference_task = reference_low_level_planner.task
     reference_robot = reference_low_level_planner.robot
@@ -199,7 +207,7 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
         # One trained model per tile in this agent's skeleton. A single-tile
         # skeleton uses the plain planner; a composed map needs the ensemble,
         # which ties the per-tile segments together at their shared boundaries.
-        model_dirs_i = [_resolve_model_dir(mid) for mid in agent_model_ids_l[i]]
+        model_dirs_i = [model_dirs_by_id[mid] for mid in agent_model_ids_l[i]]
 
         if len(model_dirs_i) > 1:
             args_i.pop('model_ids', None)
@@ -362,3 +370,59 @@ def run_multi_agent_trial(test_config: MultiAgentPlanningSingleTrialConfig):
                                  animation_duration=10)
     elif len(paths_l) > 0:
         print(f"{YELLOW}Skipping render: only {len(paths_l)}/{num_agents} agents have paths{RESET}")
+
+    return single_trial_result
+
+
+def main():
+    import argparse
+    from datetime import datetime
+
+    from mmf.common.multi_agent_utils import get_start_goal_pos_random_in_env
+    from mmf.datasets.mmd_trajectories import dataset_base_dir
+    from mmf.utils.loading import load_params_from_yaml
+
+    parser = argparse.ArgumentParser(description='Run one GLIDE trial with a trained model.')
+    parser.add_argument('--model-dir', type=Path,
+                        default=Path(TRAINED_MODELS_DIR) / 'EnvEmpty2D-RobotPlanarDisk',
+                        help='Directory containing args.yaml and checkpoints/')
+    parser.add_argument('--agents', type=int, default=2, help='Number of robots (default: 2)')
+    parser.add_argument('--seed', type=int, default=0, help='Start and goal sampling seed (default: 0)')
+    parser.add_argument('--animate', action='store_true', help='Save an animated GIF as well as a PNG')
+    args = parser.parse_args()
+    if args.agents < 1:
+        parser.error('--agents must be positive')
+
+    model_args_path = args.model_dir / 'args.yaml'
+    if not model_args_path.is_file():
+        parser.error(f'Model configuration not found at {model_args_path}')
+    dataset_subdir = load_params_from_yaml(model_args_path)['dataset_subdir']
+    dataset_args_path = dataset_base_dir / dataset_subdir / '0' / 'args.yaml'
+    if not dataset_args_path.is_file():
+        parser.error(f'Trajectory dataset configuration not found at {dataset_args_path}')
+    dataset_args = load_params_from_yaml(dataset_args_path)
+    env_name = dataset_args['env_id']
+    robot_name = dataset_args['robot_id']
+    env_class = getattr(environments, env_name)
+
+    torch.manual_seed(args.seed)
+    config = MultiAgentPlanningSingleTrialConfig()
+    config.time_str = datetime.now().strftime('%Y-%m-%d-%H-%M-%S-%f')
+    config.instance_name = f'{env_name}{robot_name}Random'
+    config.num_agents = args.agents
+    config.multi_agent_planner_class = 'GLIDE'
+    config.single_agent_planner_class = 'FlowMatching'
+    config.model_dir = str(args.model_dir)
+    config.global_model_ids = [[f'{env_name}-{robot_name}']]
+    config.agent_skeleton_l = [[[0, 0]] for _ in range(args.agents)]
+    config.start_state_pos_l, config.goal_state_pos_l = get_start_goal_pos_random_in_env(
+        args.agents, env_class, tensor_args,
+    )
+    config.runtime_limit = mmf_params.runtime_limit
+    config.render_animation = args.animate
+
+    return 0 if run_multi_agent_trial(config).success_status else 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
